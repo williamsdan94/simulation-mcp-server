@@ -1,5 +1,38 @@
 import { requireThat } from './errors.js';
-import type { Group, Inventory } from './schemas.js';
+import type { ElementType, Group, Inventory } from './schemas.js';
+
+// Supported element families: Gmsh MSH type and Elmer native type with node
+// counts, for the volume elements and their matching boundary faces.
+const FAMILIES: Record<
+  ElementType,
+  {
+    volume: { gmsh: number; elmer: number; nodes: number };
+    boundary: { gmsh: number; elmer: number; nodes: number };
+  }
+> = {
+  tet4: {
+    volume: { gmsh: 4, elmer: 504, nodes: 4 },
+    boundary: { gmsh: 2, elmer: 303, nodes: 3 },
+  },
+  tet10: {
+    volume: { gmsh: 11, elmer: 510, nodes: 10 },
+    boundary: { gmsh: 9, elmer: 306, nodes: 6 },
+  },
+  hex8: {
+    volume: { gmsh: 5, elmer: 808, nodes: 8 },
+    boundary: { gmsh: 3, elmer: 404, nodes: 4 },
+  },
+  hex20: {
+    volume: { gmsh: 17, elmer: 820, nodes: 20 },
+    boundary: { gmsh: 16, elmer: 408, nodes: 8 },
+  },
+};
+export const ELEMENT_DESCRIPTIONS: Record<ElementType, string> = {
+  tet4: 'linear tetrahedra (tet4)',
+  tet10: 'quadratic tetrahedra (tet10, curved to the CAD geometry)',
+  hex8: 'linear swept hexahedra (hex8)',
+  hex20: 'quadratic swept hexahedra (hex20 serendipity)',
+};
 
 export const meshFiles = ['mesh.header', 'mesh.nodes', 'mesh.elements', 'mesh.boundary'] as const;
 const rows = (text: string) =>
@@ -49,7 +82,9 @@ export function validateConversion(
   msh: string,
   files: Record<(typeof meshFiles)[number], string>,
   groups: (Group & { elements: number })[],
+  elementType: ElementType = 'tet4',
 ) {
+  const family = FAMILIES[elementType];
   const section = (name: string) => {
     const match = msh.match(new RegExp(`\\$${name}\\r?\\n([\\s\\S]*?)\\$End${name}`));
     requireThat(match, 'bad_mesh', `Missing MSH ${name}.`);
@@ -79,14 +114,19 @@ export function validateConversion(
   const expected = new Map<string, number>();
   for (const row of section('Elements')) {
     const [, type, tags] = row;
+    const shape =
+      type === family.volume.gmsh
+        ? family.volume
+        : type === family.boundary.gmsh
+          ? family.boundary
+          : undefined;
     requireThat(
-      type !== undefined &&
+      shape !== undefined &&
         tags !== undefined &&
-        (type === 2 || type === 4) &&
         tags >= 2 &&
-        row.length === 3 + tags + (type === 2 ? 3 : 4),
+        row.length === 3 + tags + shape.nodes,
       'bad_mesh',
-      'Unexpected MSH element.',
+      `Unexpected MSH element for a ${elementType} mesh.`,
     );
     const key = signature(row[3]!, row.slice(3 + tags), sourceNodes);
     expected.set(key, (expected.get(key) ?? 0) + 1);
@@ -109,14 +149,15 @@ export function validateConversion(
     const offset = dimension === 3 ? 3 : 5;
     const [elementId, group] = row;
     const type = row[offset - 1];
+    const shape = dimension === 3 ? family.volume : family.boundary;
     requireThat(
       elementId !== undefined &&
         group !== undefined &&
         row.every(Number.isFinite) &&
-        type === (dimension === 3 ? 504 : 303) &&
-        row.length === offset + (dimension === 3 ? 4 : 3),
+        type === shape.elmer &&
+        row.length === offset + shape.nodes,
       'bad_mesh',
-      'Unexpected native element.',
+      `Unexpected native element for a ${elementType} mesh.`,
     );
     requireThat(
       groups.some((g) => g.id === group && g.dimension === dimension),
@@ -214,6 +255,7 @@ export function validateConversion(
     else grouped.set(root, [id]);
   }
   return {
+    elementType,
     nodeCount: nativeNodes.size,
     elementCount: volumes.length,
     connectedBodies: [...grouped.values()].map((c) => [...c].sort((a, b) => a - b)),

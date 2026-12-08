@@ -162,6 +162,12 @@ const queryResultsOutputSchema = z.strictObject({
         })
         .optional(),
       mode: z.number().int().positive().max(20).optional(),
+      selection: z.string().optional(),
+      location: z
+        .array(z.number())
+        .length(3)
+        .optional()
+        .describe('Undeformed model coordinates (m) of the extreme value, when known.'),
     }),
   ),
   acceptance: z.array(

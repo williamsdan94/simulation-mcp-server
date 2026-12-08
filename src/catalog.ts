@@ -172,8 +172,25 @@ export const PHYSICS_CATALOG: PhysicsHelp[] = [
       'stress_xx_max',
       'stress_xx_mean',
       'von_mises_stress_max',
+      'reaction_force_x',
+      'reaction_force_y',
+      'reaction_force_z',
+      'reaction_force_magnitude',
     ],
-    controls: ['small-strain', 'linear-elastic', 'static'],
+    controls: [
+      'small-strain',
+      'linear-elastic',
+      'static',
+      'elements: tet4, tet10, hex8, hex20',
+      'linear system: auto, direct, iterative',
+    ],
+    notes: [
+      'mesh.elementOrder 2 gives quadratic elements (tet10, or hex20 with elementShape "hexahedral"); prefer it for bending-dominated parts, where linear tetrahedra are far too stiff.',
+      'mesh.elementShape "hexahedral" sweeps hexahedra through a solid of constant thickness (sheet-metal style parts, bends included) with mesh.throughThicknessLayers layers (default 4 for linear, 2 for quadratic). Solids that are not a single constant-thickness sheet fail preparation with an explanation; use tetrahedra for them.',
+      'reaction_force_* sum the support forces over every fixed or prescribed-displacement surface (N, model axes); add selection to an observation to restrict it to one such surface. The sum balances the applied loads.',
+      'von_mises_stress_max and displacement_magnitude_min/max report the location (metres, model axes) where they occur.',
+      'solver.linearSystem "auto" (default) factorizes directly with UMFPACK up to 200000 unknowns and uses BiCGStab + ILU1 beyond that; solver.timeout bounds meshing and solving (default: the server limit, 120 s unless SIMULATION_TIMEOUT_MS is set; max 60 min).',
+    ],
     materials: [
       { field: 'youngsModulus', units: 'Pa', required: true },
       {
@@ -252,6 +269,12 @@ export const PHYSICS_CATALOG: PhysicsHelp[] = [
         time: 'unsupported',
         mode: false,
       },
+      ...[
+        'reaction_force_x',
+        'reaction_force_y',
+        'reaction_force_z',
+        'reaction_force_magnitude',
+      ].map((quantity) => ({ quantity, units: 'N', time: 'unsupported' as const, mode: false })),
     ],
     examples: [
       {
@@ -285,7 +308,13 @@ export const PHYSICS_CATALOG: PhysicsHelp[] = [
     materialModels: ['isotropic-linear-elastic-with-density'],
     boundaryKinds: ['fixed-displacement', 'free'],
     quantities: ['eigenfrequency'],
-    controls: ['undamped', 'unloaded', 'up-to-20-modes'],
+    controls: [
+      'undamped',
+      'unloaded',
+      'up-to-20-modes',
+      'elements: tet4, tet10, hex8, hex20',
+      'linear system: auto, direct, iterative',
+    ],
     materials: [
       { field: 'youngsModulus', units: 'Pa', required: true },
       {
@@ -513,15 +542,16 @@ export const PHYSICS_CATALOG: PhysicsHelp[] = [
 
 const STUDY_SHAPE = {
   required: ['schemaVersion', 'name', 'objective', 'model', 'selections', 'mesh', 'physics'],
-  optional: ['observations', 'acceptanceCriteria', 'assumptions', 'displayUnits'],
+  optional: ['observations', 'acceptanceCriteria', 'assumptions', 'displayUnits', 'solver'],
   notes: [
     'schemaVersion is "1".',
     'model needs { source, inspection } artifact references returned by inspect_model.',
     'selections use dimension-qualified entity IDs (3:tag, 2:tag) and must cover every inspected entity exactly once.',
-    'mesh is { minSize, maxSize, units?, elementOrder: 1 }; units defaults to m and accepts mm, cm, in or ft.',
+    'mesh is { minSize, maxSize, units?, elementOrder: 1 | 2, elementShape?: "tetrahedral" | "hexahedral", throughThicknessLayers?, refinements?: [{ selection, size }] }; units defaults to m and accepts mm, cm, in or ft. elementOrder 2 and hexahedral shape are for static-structural and modal only; refinements name surface selections meshed at size near them.',
+    'solver is optional { linearSystem?: "auto" | "direct" | "iterative", timeout?: { value, units } }; linearSystem applies to static-structural and modal, timeout (max 1 h) to every physics.',
     'Quantities accept compatible engineering units such as mm, in, psi, ksi, lbf, degC and degF; the server converts them to SI.',
     'Each physics material may include optional reference { designation, source: { name, revision }, basis }. This caller-supplied identity is stored with the study but not verified by Simulation.',
-    'Each observation is { id, quantity, time?, mode? }; id must be unique, quantity comes from the physics entry.',
+    'Each observation is { id, quantity, time?, mode?, selection? }; id must be unique, quantity comes from the physics entry; selection restricts reaction_force_* to one fixed or prescribed surface selection.',
     'acceptanceCriteria compare an observation id against a threshold in a compatible unit; both are converted to SI.',
     'displayUnits optionally chooses result units, e.g. { length: "in", pressure: "ksi" }; observations are returned in those units.',
   ],

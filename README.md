@@ -171,8 +171,40 @@ engineering units (for example `mm`, `in`, `psi`, `ksi`, `lbf`, `degC`) and are
 converted at the API boundary. Mesh sizes default to metres and accept `mm`,
 `cm`, `in` or `ft` through `mesh.units`. Results are SI by default; an optional
 `displayUnits` block (for example `{ "length": "in", "pressure": "ksi" }`)
-returns observations in the engineer's units. Linear tetrahedra are still the
-only supported element type.
+returns observations in the engineer's units.
+
+### Mesh and solver options (static-structural and modal)
+
+Thermal, DC and laminar-flow studies mesh with linear tetrahedra. Structural and
+modal studies may also choose:
+
+| Study field                   | Values                                           | Effect                                                                                                                                                                                                                         |
+| ----------------------------- | ------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `mesh.elementOrder`           | `1` (default) or `2`                             | Quadratic elements: tet10, or hex20 with hexahedra. Use them for bending: linear tetrahedra are far too stiff (a 2-element-thick cantilever deflects ~43 % too little).                                                        |
+| `mesh.elementShape`           | `"tetrahedral"` (default), `"hexahedral"`        | Sweeps hexahedra (hex8/hex20) through a solid of constant thickness — sheet-metal parts with bends and holes. Other solids fail preparation with `Hexahedral sweep is not possible: …` and the reason.                         |
+| `mesh.throughThicknessLayers` | 1–64                                             | Element layers through the sheet (default 4 for hex8, 2 for hex20). Hexahedral only.                                                                                                                                           |
+| `mesh.refinements`            | `[{ selection, size }]`                          | Meshes the named surface selections at `size` (in `mesh.units`, between `minSize` and `maxSize`), growing back to `maxSize` within three `maxSize` of them. Tetrahedral meshes; with hexahedra only the swept skin is refined. |
+| `solver.linearSystem`         | `"auto"` (default), `"direct"`, `"iterative"`    | `direct` factorizes with UMFPACK (`Big Umfpack`); `iterative` is BiCGStab + ILU1. `auto` uses direct up to 200 000 unknowns (3 × nodes) and iterative beyond, recording the choice in the prepared study's diagnostics.        |
+| `solver.timeout`              | duration, e.g. `{ "value": 30, "units": "min" }` | Bounds meshing and solving for this study (any physics); default is the server's `SIMULATION_TIMEOUT_MS` (120 s unless set), maximum 1 h. A run that exceeds it ends with status `timeout`.                                    |
+
+The hexahedral sweep detects the sheet automatically: it measures the thickness
+across every face, takes the two connected skins of that constant thickness,
+quad-meshes one skin, and extrudes it along the (mitred) inward normal through
+the layers. Every other face must be a side wall of that thickness. Quadratic
+hexahedra use 20-node serendipity elements.
+
+Static-structural results also report the support reactions,
+`reaction_force_x/y/z/magnitude`, in newtons along the model axes: the sum of
+Elmer's nodal displacement loads over every node of the fixed and
+prescribed-displacement surfaces (each node counted once). They balance the
+applied loads. An observation may add `"selection": "<surface selection>"` to
+report the reaction of one such surface. `von_mises_stress_max` and
+`displacement_magnitude_min/max` carry the location (metres, model axes) where
+they occur.
+
+Studies prepared before these options existed keep their stored cases and
+re-run unchanged; newly prepared structural and modal studies pick the solver as
+described above and compute reactions.
 
 Material entries may carry an optional `reference` with the designation, source
 name/revision, and basis returned by a reference tool such as Standards. The
@@ -316,7 +348,12 @@ MCP channel). Set `MCP_LOG_LEVEL` (`debug`|`info`|`warn`|`error`, default
 - Typed inputs generate deterministic SIF. PyElmer and model-authored SIF are
   unnecessary for supported workflows.
 - ASCII MSH 2.2 transfers explicit physical groups to ElmerGrid; converted group
-  membership and connectivity are verified instead of trusting labels alone.
+  membership and connectivity are verified instead of trusting labels alone. The
+  check knows each element family (tet4/tri3, tet10/tri6, hex8/quad4,
+  hex20/quad8) and rejects a mesh whose element types differ from the request.
+- Swept hexahedra are built node by node in the worker and handed back to Gmsh
+  as a discrete model carrying the original entity tags, so physical groups,
+  selections and conversion are the same as for tetrahedra.
 - Upstream Elmer and Gmsh are external tools provisioned by Nix, not downloaded
   by npm at server startup. Non-Nix deployments can configure executable paths.
 - Scalar summaries and VTU inventory are intentionally limited to the supported
@@ -333,8 +370,11 @@ single artifact: its metadata references individual native files.
 
 ## Limits
 
-- Linear tetrahedra only; studies are small-strain and use the physics kinds
-  listed above. Every engineering input is explicit — materials, boundaries, and
+- Tetrahedra (linear or quadratic) for every physics; swept hexahedra only for
+  constant-thickness solids in static-structural and modal studies. Studies are
+  small-strain and use the physics kinds listed above.
+- MUMPS is not available (the local Elmer build has no MPI); the direct solver is
+  serial UMFPACK, which needs roughly 4 GB at 165 000 hex20 unknowns. Every engineering input is explicit — materials, boundaries, and
   idealisations are never inferred.
 - Results are numerical evidence, not engineering certification; a failed
   acceptance criterion is an engineering result, not a solver error.
@@ -346,21 +386,21 @@ single artifact: its metadata references individual native files.
 Requires Node.js 26+ and [`just`](https://github.com/casey/just). A Nix flake and
 `.envrc` provide the toolchain; run `direnv allow` after changing either.
 
-| Recipe             | Purpose                                         |
-| ------------------ | ----------------------------------------------- |
-| `just setup`       | Install dependencies (npm scripts disabled).    |
-| `just dev`         | Run the server over stdio.                      |
-| `just start`       | Run the compiled server.                        |
-| `just build`       | Compile into `dist/`.                           |
-| `just test`        | Run solver-independent unit tests.              |
-| `just test-integration` | Run the opt-in Gmsh/Elmer integration benchmark.|
-| `just lint`        | Run oxlint.                                     |
-| `just fmt`         | Rewrite formatting with Prettier.               |
-| `just fmt-check`   | Verify formatting.                              |
-| `just typecheck`   | Run `tsc --noEmit`.                             |
-| `just check`       | `fmt-check` + `lint` + `typecheck` + `test`.    |
-| `just fixture`     | Regenerate the analytic bar fixture.            |
-| `just clean`       | Remove build output.                            |
+| Recipe                  | Purpose                                          |
+| ----------------------- | ------------------------------------------------ |
+| `just setup`            | Install dependencies (npm scripts disabled).     |
+| `just dev`              | Run the server over stdio.                       |
+| `just start`            | Run the compiled server.                         |
+| `just build`            | Compile into `dist/`.                            |
+| `just test`             | Run solver-independent unit tests.               |
+| `just test-integration` | Run the opt-in Gmsh/Elmer integration benchmark. |
+| `just lint`             | Run oxlint.                                      |
+| `just fmt`              | Rewrite formatting with Prettier.                |
+| `just fmt-check`        | Verify formatting.                               |
+| `just typecheck`        | Run `tsc --noEmit`.                              |
+| `just check`            | `fmt-check` + `lint` + `typecheck` + `test`.     |
+| `just fixture`          | Regenerate the analytic bar fixture.             |
+| `just clean`            | Remove build output.                             |
 
 Server logs go to stderr as newline-delimited pino JSON. `MCP_LOG_LEVEL`
 (`debug`|`info`|`warn`|`error`), `MCP_LOG_FORMAT=human`, and `MCP_TRACE_ID` tune

@@ -28,10 +28,12 @@ import type {
 
 export type CaseConfig = Thermal | StaticStructural | Modal | DcConduction | LaminarFlowConfig;
 export type StudyPhysics = Study['physics'];
-export type MeshContext = Pick<Mesh, 'groups' | 'connectedBodies' | 'boundaryBodies'>;
+export type MeshContext = Pick<Mesh, 'groups' | 'connectedBodies' | 'boundaryBodies'> &
+  Partial<Pick<Mesh, 'nodeCount'>>;
 export type BuildContext = {
   groupId: Map<string, number>;
   surfaces: string[];
+  linearSystem: NonNullable<NonNullable<Study['solver']>['linearSystem']>;
 };
 
 type SteadyThermalStudy = Extract<StudyPhysics, { kind: 'steady-thermal' }>;
@@ -56,7 +58,7 @@ export type PhysicsDefinition = {
   build(physics: StudyPhysics, context: BuildContext): CaseConfig;
   diagnostics(physics: StudyPhysics): string[];
   observationUnits: Record<string, string>;
-  metrics?: (vtu: ParsedVtu, source: ArtifactRef, time?: number) => Summary[];
+  metrics?: (vtu: ParsedVtu, source: ArtifactRef, time?: number, config?: CaseConfig) => Summary[];
 };
 
 // Erases the per-kind physics type so the table is homogeneous; the lookup
@@ -70,7 +72,7 @@ function definePhysics<P extends StudyPhysics>(definition: {
   build: (physics: P, context: BuildContext) => CaseConfig;
   diagnostics: (physics: P) => string[];
   observationUnits: Record<string, string>;
-  metrics?: (vtu: ParsedVtu, source: ArtifactRef, time?: number) => Summary[];
+  metrics?: (vtu: ParsedVtu, source: ArtifactRef, time?: number, config?: CaseConfig) => Summary[];
 }): PhysicsDefinition {
   return definition;
 }
@@ -160,8 +162,9 @@ export const PHYSICS: PhysicsDefinition[] = [
     normalize: normalizeStaticStructural,
     generate: (config) => generateStaticStructuralSif(config as StaticStructural),
     resultField: { name: 'displacement', components: 3 },
-    build: (physics, { groupId }) => ({
+    build: (physics, { groupId, linearSystem }) => ({
       physics: 'static-structural' as const,
+      controls: { linearSystem },
       materials: physics.materials.map((material) => ({
         group: groupId.get(material.selection)!,
         youngsModulus: material.youngsModulus,
@@ -191,7 +194,7 @@ export const PHYSICS: PhysicsDefinition[] = [
       }),
     }),
     diagnostics: () => [
-      'Static, isotropic, linear small-strain elasticity; explicit SI material and surface conditions; linear tetrahedra.',
+      'Static, isotropic, linear small-strain elasticity; explicit SI material and surface conditions; nodal reaction forces on fixed and prescribed-displacement surfaces.',
     ],
     observationUnits: {
       displacement_magnitude_min: 'm',
@@ -201,8 +204,15 @@ export const PHYSICS: PhysicsDefinition[] = [
       stress_xx_max: 'Pa',
       stress_xx_mean: 'Pa',
       von_mises_stress_max: 'Pa',
+      reaction_force_x: 'N',
+      reaction_force_y: 'N',
+      reaction_force_z: 'N',
+      reaction_force_magnitude: 'N',
     },
-    metrics: (vtu, source) => parseStaticStructuralVtuMetrics(vtu, source),
+    metrics: (vtu, source, _time, config) =>
+      parseStaticStructuralVtuMetrics(vtu, source, {
+        locations: config?.physics === 'static-structural' && config.controls !== undefined,
+      }),
   }),
   definePhysics<ModalStudy>({
     studyKind: 'modal',
@@ -210,8 +220,9 @@ export const PHYSICS: PhysicsDefinition[] = [
     normalize: normalizeModal,
     generate: (config) => generateModalSif(config as Modal),
     resultField: { name: 'temperature', components: 1 },
-    build: (physics, { groupId }) => ({
+    build: (physics, { groupId, linearSystem }) => ({
       physics: 'modal' as const,
+      controls: { linearSystem },
       materials: physics.materials.map((material) => ({
         group: groupId.get(material.selection)!,
         youngsModulus: material.youngsModulus,

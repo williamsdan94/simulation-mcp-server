@@ -2,6 +2,8 @@ import { readFileSync } from 'node:fs';
 import { z } from 'zod';
 import { dimensionOfCanonical, toSI } from './units.js';
 
+/** Upper bound for any meshing or solver process timeout (one hour). */
+export const MAX_TIMEOUT_MS = 3_600_000;
 export const artifactContract = JSON.parse(
   readFileSync(new URL('../contracts/artifact-ref.schema.json', import.meta.url), 'utf8'),
 );
@@ -18,18 +20,62 @@ const lengthUnits = z.enum(['m', 'mm', 'cm', 'in', 'ft']).default('m').meta({
   description: 'Unit of minSize and maxSize. Converted to metres before meshing.',
 });
 
+export const ELEMENT_SHAPES = ['tetrahedral', 'hexahedral'] as const;
+export const ELEMENT_TYPES = ['tet4', 'tet10', 'hex8', 'hex20'] as const;
+export type ElementType = (typeof ELEMENT_TYPES)[number];
+export const elementOrderSchema = z.union([z.literal(1), z.literal(2)]);
+export const elementShapeSchema = z.enum(ELEMENT_SHAPES);
+export const layersSchema = z.number().int().min(1).max(64);
+/** Default through-thickness layers of a swept hexahedral mesh, per element order. */
+export const DEFAULT_SWEEP_LAYERS = { 1: 4, 2: 2 } as const;
+export function elementTypeOf(shape: (typeof ELEMENT_SHAPES)[number], order: 1 | 2): ElementType {
+  return shape === 'hexahedral' ? (order === 2 ? 'hex20' : 'hex8') : order === 2 ? 'tet10' : 'tet4';
+}
+// Mesh generation controls sent to the Gmsh worker. Fields beyond the sizes are
+// optional so meshes recorded before they existed still parse unchanged.
 export const controlsSchema = z
   .strictObject({
     minSize: z.number().positive().max(1000),
     maxSize: z.number().positive().max(1000),
     units: lengthUnits,
+    elementOrder: elementOrderSchema.optional(),
+    elementShape: elementShapeSchema.optional(),
+    layers: layersSchema.optional(),
+    refinements: z
+      .array(
+        z.strictObject({
+          surfaces: z.array(z.number().int().positive()).min(1),
+          size: z.number().positive().max(1000),
+        }),
+      )
+      .optional(),
   })
   .refine((x) => x.minSize <= x.maxSize, 'minSize must not exceed maxSize')
+  .refine(
+    (x) => x.layers === undefined || x.elementShape === 'hexahedral',
+    'layers applies only to hexahedral meshes',
+  )
+  .refine(
+    (x) => (x.refinements ?? []).every((r) => r.size >= x.minSize && r.size <= x.maxSize),
+    'Refinement sizes must lie between minSize and maxSize',
+  )
   .transform((input) => ({
     minSize: toSI(input.minSize, input.units).value,
     maxSize: toSI(input.maxSize, input.units).value,
     units: 'm' as const,
+    ...(input.elementOrder === undefined ? {} : { elementOrder: input.elementOrder }),
+    ...(input.elementShape === undefined ? {} : { elementShape: input.elementShape }),
+    ...(input.layers === undefined ? {} : { layers: input.layers }),
+    ...(input.refinements === undefined
+      ? {}
+      : {
+          refinements: input.refinements.map((r) => ({
+            surfaces: r.surfaces,
+            size: toSI(r.size, input.units).value,
+          })),
+        }),
   }));
+export type MeshControls = z.infer<typeof controlsSchema>;
 export const groupSchema = z.strictObject({
   id: z.number().int().min(1).max(999),
   name: z.string().regex(/^[A-Za-z][A-Za-z0-9_]{0,47}$/),
@@ -210,6 +256,13 @@ export type Thermal = z.infer<typeof thermalSchema>;
 // Poisson ratio is capped at 0.45: the displacement-based solvers on linear
 // tetrahedra lock as nu approaches 0.5, so a near-incompressible request is
 // rejected rather than silently over-stiffened.
+// Present on cases prepared by this server version. Absent (cases recorded
+// before it) keeps the original SIF byte-for-byte so old artifacts still run.
+export const LINEAR_SYSTEMS = ['auto', 'direct', 'iterative'] as const;
+const solverControlsSchema = z.strictObject({
+  linearSystem: z.enum(LINEAR_SYSTEMS),
+});
+export type SolverControls = z.infer<typeof solverControlsSchema>;
 const structuralMaterialSchema = z.strictObject({
   group: z.number().int().positive(),
   youngsModulus: quantity('Pa', true),
@@ -240,6 +293,7 @@ export const staticStructuralSchema = z.strictObject({
   physics: z.literal('static-structural'),
   materials: z.array(structuralMaterialSchema).min(1),
   boundaries: z.array(structuralBoundarySchema).min(1),
+  controls: solverControlsSchema.optional(),
 });
 export type StaticStructural = z.infer<typeof staticStructuralSchema>;
 export const modalSchema = z.strictObject({
@@ -270,6 +324,7 @@ export const modalSchema = z.strictObject({
     )
     .min(1),
   modes: z.number().int().positive().max(20),
+  controls: solverControlsSchema.optional(),
 });
 export type Modal = z.infer<typeof modalSchema>;
 const dcBoundarySchema = z.discriminatedUnion('kind', [
@@ -390,6 +445,8 @@ export const workerMeshSchema = z.strictObject({
   nodeCount: z.number().int().positive(),
   elementCount: z.number().int().positive(),
   minimumQuality: z.number().positive(),
+  elementType: z.enum(ELEMENT_TYPES),
+  diagnostics: z.array(z.string()),
 });
 export const meshSchema = z.strictObject({
   kind: z.literal('simulation-mesh-v1'),
@@ -407,6 +464,8 @@ export const meshSchema = z.strictObject({
   gmshVersion: z.string(),
   elmerGridVersion: z.string(),
   minimumQuality: z.number().positive(),
+  // Absent on meshes recorded before element types were selectable (tet4).
+  elementType: z.enum(ELEMENT_TYPES).optional(),
   nodeCount: z.number().int().positive(),
   elementCount: z.number().int().positive(),
   connectedBodies: z.array(z.array(z.number().int().positive())),
@@ -426,6 +485,9 @@ export const caseSchema = z.strictObject({
     laminarFlowConfigSchema,
   ]),
   sif: artifactSchema,
+  execution: z
+    .strictObject({ timeoutMs: z.number().int().positive().max(MAX_TIMEOUT_MS) })
+    .optional(),
 });
 export type Case = z.infer<typeof caseSchema>;
 
@@ -445,6 +507,10 @@ export const OBSERVATION_QUANTITIES = [
   'stress_xx_max',
   'stress_xx_mean',
   'von_mises_stress_max',
+  'reaction_force_x',
+  'reaction_force_y',
+  'reaction_force_z',
+  'reaction_force_magnitude',
   'eigenfrequency',
   'potential_min',
   'potential_max',
@@ -470,10 +536,32 @@ export const studySchema = z.strictObject({
       minSize: z.number().positive().max(1000),
       maxSize: z.number().positive().max(1000),
       units: lengthUnits.optional(),
-      elementOrder: z.literal(1).meta({
+      elementOrder: elementOrderSchema.meta({
         description:
-          'Mesh element order. Only 1 (linear elements) is implemented; quadratic elements are not available.',
+          'Element order: 1 = linear (tet4/hex8), 2 = quadratic (tet10/hex20). Quadratic elements are much more accurate in bending and are available for static-structural and modal studies.',
       }),
+      elementShape: elementShapeSchema.optional().meta({
+        description:
+          "Element shape, default 'tetrahedral'. 'hexahedral' sweeps a quad mesh of one skin through the thickness of a constant-thickness sheet part (flat, bent or perforated); other geometry is rejected with an explanation. Static-structural and modal only.",
+      }),
+      throughThicknessLayers: layersSchema.optional().meta({
+        description:
+          'Hexahedral only: element layers through the sheet thickness (default 4 for linear, 2 for quadratic elements).',
+      }),
+      refinements: z
+        .array(
+          z.strictObject({
+            selection: selectionName.meta({
+              description: 'A surface selection to refine around.',
+            }),
+            size: z.number().positive().max(1000).meta({
+              description:
+                'Target element size on and near the selection, in mesh units; between minSize and maxSize. Grows to maxSize over three maxSize lengths.',
+            }),
+          }),
+        )
+        .optional()
+        .meta({ description: 'Local mesh refinement on selected surfaces.' }),
     })
     .transform((input) => {
       const unit = input.units ?? 'm';
@@ -482,9 +570,49 @@ export const studySchema = z.strictObject({
         maxSize: toSI(input.maxSize, unit).value,
         units: 'm' as const,
         elementOrder: input.elementOrder,
+        ...(input.elementShape === undefined ? {} : { elementShape: input.elementShape }),
+        ...(input.throughThicknessLayers === undefined
+          ? {}
+          : { throughThicknessLayers: input.throughThicknessLayers }),
+        ...(input.refinements === undefined
+          ? {}
+          : {
+              refinements: input.refinements.map((refinement) => ({
+                selection: refinement.selection,
+                size: toSI(refinement.size, unit).value,
+              })),
+            }),
       };
     })
-    .refine((mesh) => mesh.minSize <= mesh.maxSize, 'minSize must not exceed maxSize'),
+    .refine((mesh) => mesh.minSize <= mesh.maxSize, 'minSize must not exceed maxSize')
+    .refine(
+      (mesh) =>
+        (mesh.refinements ?? []).every(
+          (refinement) => refinement.size >= mesh.minSize && refinement.size <= mesh.maxSize,
+        ),
+      'Refinement sizes must lie between minSize and maxSize',
+    )
+    .refine(
+      (mesh) => mesh.throughThicknessLayers === undefined || mesh.elementShape === 'hexahedral',
+      'throughThicknessLayers applies only to elementShape hexahedral',
+    ),
+  solver: z
+    .strictObject({
+      linearSystem: z.enum(LINEAR_SYSTEMS).optional().meta({
+        description:
+          "Static-structural and modal only. 'direct' factorizes with UMFPACK (robust; memory grows quickly with size), 'iterative' uses BiCGStab with ILU(1), 'auto' (default) picks direct up to 200000 unknowns and iterative above.",
+      }),
+      timeout: quantity('s', true)
+        .refine(({ value }) => value * 1000 <= MAX_TIMEOUT_MS, {
+          message: 'timeout must not exceed 3600 s',
+        })
+        .optional()
+        .meta({
+          description:
+            "Wall-clock limit for each meshing and solver process of this study, e.g. { value: 600, units: 's' }. Defaults to the server's configured limit (SIMULATION_TIMEOUT_MS, 120 s unless set); at most 3600 s.",
+        }),
+    })
+    .optional(),
   displayUnits: z
     .strictObject({
       length: z.enum(['m', 'mm', 'cm', 'in', 'ft']).optional(),
@@ -712,6 +840,10 @@ export const studySchema = z.strictObject({
         quantity: z.enum(OBSERVATION_QUANTITIES),
         time: quantity('s', true).optional(),
         mode: z.number().int().positive().max(20).optional(),
+        selection: selectionName.optional().meta({
+          description:
+            'Reaction forces only: a fixed- or prescribed-displacement surface selection. Omit for the total over all of them.',
+        }),
       }),
     )
     .default([]),
@@ -756,6 +888,11 @@ export const summarySchema = z.strictObject({
   method: z.string(),
   source: artifactSchema,
   time: z.strictObject({ value: z.number().nonnegative(), units: z.literal('s') }).optional(),
+  location: z
+    .array(z.number())
+    .length(3)
+    .optional()
+    .describe('Undeformed model coordinates (m, step-world-si) of the reported extreme value.'),
 });
 export const resultSchema = z.strictObject({
   artifact: artifactSchema,

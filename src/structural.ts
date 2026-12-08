@@ -5,12 +5,40 @@ import {
   staticStructuralSchema,
   type Mesh,
   type Modal,
+  type SolverControls,
   type StaticStructural,
 } from './schemas.js';
 
+export type StructuralMeshContext = Pick<Mesh, 'groups' | 'connectedBodies' | 'boundaryBodies'> &
+  Partial<Pick<Mesh, 'nodeCount'>>;
+
+/**
+ * Unknowns (3 per node) up to which 'auto' factorizes directly. Measured on
+ * this toolchain: 165k unknowns of hex20 took ~4 GB and 85 s with UMFPACK, 204k
+ * of hex8 ~2.8 GB and 45 s; beyond this the memory risk outweighs the speed.
+ */
+export const AUTO_DIRECT_UNKNOWNS = 200_000;
+
+// 'auto' is resolved once, against the mesh, so the stored case names the
+// solver that actually ran and regenerating its SIF is deterministic.
+export function resolveSolverControls(
+  controls: SolverControls | undefined,
+  mesh: StructuralMeshContext,
+): SolverControls | undefined {
+  if (!controls || controls.linearSystem !== 'auto') return controls;
+  const unknowns = 3 * (mesh.nodeCount ?? Number.POSITIVE_INFINITY);
+  return { linearSystem: unknowns <= AUTO_DIRECT_UNKNOWNS ? 'direct' : 'iterative' };
+}
+
+function linearSystemSif(controls: SolverControls) {
+  return controls.linearSystem === 'direct'
+    ? '  Linear System Solver = Direct\n  Linear System Direct Method = Big Umfpack'
+    : '  Linear System Solver = Iterative\n  Linear System Iterative Method = BiCGstab\n  Linear System Preconditioning = ILU1\n  Linear System Max Iterations = 10000\n  Linear System Convergence Tolerance = 1.0e-10\n  Linear System Abort Not Converged = True';
+}
+
 export function normalizeStaticStructural(
   input: unknown,
-  mesh: Pick<Mesh, 'groups' | 'connectedBodies' | 'boundaryBodies'>,
+  mesh: StructuralMeshContext,
 ): StaticStructural {
   const config = staticStructuralSchema.parse(input);
   const volumes = mesh.groups.filter((g) => g.dimension === 3).map((g) => g.id);
@@ -46,10 +74,12 @@ export function normalizeStaticStructural(
     'invalid_physics',
     'Each disconnected body component requires a fixed-displacement boundary.',
   );
+  const controls = resolveSolverControls(config.controls, mesh);
   return {
     ...config,
     materials: [...config.materials].sort((a, b) => a.group - b.group),
     boundaries: [...config.boundaries].sort((a, b) => a.group - b.group),
+    ...(controls ? { controls } : {}),
   };
 }
 
@@ -80,13 +110,17 @@ export function generateStaticStructuralSif(config: StaticStructural): string {
       return `Boundary Condition ${i + 1}\n  Target Boundaries(1) = Integer ${b.group}\n${rows}${rows ? '\n' : ''}End\n\n`;
     })
     .join('');
+  // Cases with solver controls also compute nodal reaction loads and keep the
+  // mesh undeformed in the output, so result coordinates are model coordinates.
+  const solverLines = config.controls
+    ? `  Calculate Stresses = True\n  Calculate Loads = True\n  Displace Mesh = False\n${linearSystemSif(config.controls)}\n  Nonlinear System Max Iterations = 1`
+    : undefined;
+  if (solverLines)
+    return `Header\n  CHECK KEYWORDS Warn\n  Mesh DB "." "mesh"\n  Include Path ""\n  Results Directory ""\nEnd\n\nSimulation\n  Max Output Level = 5\n  Coordinate System = Cartesian 3D\n  Simulation Type = Steady State\n  Steady State Max Iterations = 1\n  Output Intervals = 1\nEnd\n\nEquation 1\n  Active Solvers(2) = 1 2\n  Stress Analysis = True\nEnd\n\nSolver 1\n  Equation = Linear Elasticity\n  Procedure = "StressSolve" "StressSolver"\n  Variable = -dofs 3 Displacement\n  Variable DOFs = 3\n${solverLines}\nEnd\n\nSolver 2\n  Exec Solver = After Simulation\n  Equation = ResultOutput\n  Procedure = "ResultOutputSolve" "ResultOutputSolver"\n  Output File Name = "result"\n  Vtu Format = Logical True\n  Binary Output = Logical False\n  Save Geometry Ids = Logical True\nEnd\n\n${bodies}\n\n${materials}\n\n${boundaries}`;
   return `Header\n  CHECK KEYWORDS Warn\n  Mesh DB "." "mesh"\n  Include Path ""\n  Results Directory ""\nEnd\n\nSimulation\n  Max Output Level = 5\n  Coordinate System = Cartesian 3D\n  Simulation Type = Steady State\n  Steady State Max Iterations = 1\n  Output Intervals = 1\nEnd\n\nEquation 1\n  Active Solvers(2) = 1 2\n  Stress Analysis = True\nEnd\n\nSolver 1\n  Equation = Linear Elasticity\n  Procedure = "StressSolve" "StressSolver"\n  Variable = -dofs 3 Displacement\n  Variable DOFs = 3\n  Calculate Stresses = True\n  Linear System Solver = Iterative\n  Linear System Iterative Method = BiCGstab\n  Linear System Preconditioning = ILU1\n  Linear System Max Iterations = 2000\n  Linear System Convergence Tolerance = 1.0e-10\n  Linear System Abort Not Converged = True\n  Nonlinear System Max Iterations = 1\nEnd\n\nSolver 2\n  Exec Solver = After Simulation\n  Equation = ResultOutput\n  Procedure = "ResultOutputSolve" "ResultOutputSolver"\n  Output File Name = "result"\n  Vtu Format = Logical True\n  Binary Output = Logical False\n  Save Geometry Ids = Logical True\nEnd\n\n${bodies}\n\n${materials}\n\n${boundaries}`;
 }
 
-export function normalizeModal(
-  input: unknown,
-  mesh: Pick<Mesh, 'groups' | 'connectedBodies' | 'boundaryBodies'>,
-): Modal {
+export function normalizeModal(input: unknown, mesh: StructuralMeshContext): Modal {
   const config = modalSchema.parse(input);
   const volumes = mesh.groups.filter((group) => group.dimension === 3).map((group) => group.id);
   const surfaces = mesh.groups.filter((group) => group.dimension === 2).map((group) => group.id);
@@ -110,10 +144,12 @@ export function normalizeModal(
     'invalid_physics',
     'Each disconnected body component requires a fixed-displacement boundary for modal analysis.',
   );
+  const controls = resolveSolverControls(config.controls, mesh);
   return {
     ...config,
     materials: [...config.materials].sort((a, b) => a.group - b.group),
     boundaries: [...config.boundaries].sort((a, b) => a.group - b.group),
+    ...(controls ? { controls } : {}),
   };
 }
 
@@ -165,11 +201,15 @@ Solver 1
   Eigen System Values = Integer ${config.modes}
   Eigen System Select = String "Smallest Magnitude"
   Eigen System Convergence Tolerance = Real 1.0e-8
-  Linear System Solver = String "Iterative"
+${
+  config.controls
+    ? linearSystemSif(config.controls)
+    : `  Linear System Solver = String "Iterative"
   Linear System Iterative Method = String "BiCGstab"
   Linear System Preconditioning = String "ILU1"
   Linear System Max Iterations = Integer 2000
-  Linear System Convergence Tolerance = Real 1.0e-10
+  Linear System Convergence Tolerance = Real 1.0e-10`
+}
   Nonlinear System Max Iterations = Integer 1
 End
 

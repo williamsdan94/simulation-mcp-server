@@ -1,6 +1,6 @@
 # Analytic bar (MIT)
 
-**Nothing here is committed.** `generate_bar.py` writes both fixtures with the Gmsh Python API,
+**Nothing here is committed.** `generate_bar.py` writes every fixture with the Gmsh Python API,
 through `just fixture` — and `just test-integration` runs that first. A stored STEP file cannot
 be reviewed in a diff, and nothing would regenerate it.
 
@@ -8,6 +8,8 @@ be reviewed in a diff, and nothing would regenerate it.
 | --------------- | ------------- | ---------------------------------------------------------------------------------------------------------------------- |
 | `bar.step`      | 100 × 10 × 10 | mm — the thermal benchmark below.                                                                                      |
 | `bar-inch.step` | 4 × 0.5 × 0.5 | in — a separate specification, not the same shape relabelled: 0.1016 m long and 1 in³, which is what its test asserts. |
+| `strip.step`    | 60 × 6 × 2    | mm — cantilever strip for element-order, solver and reaction checks (`structural-elements.integration.test.ts`).       |
+| `bracket.step`  | bent L sheet  | mm — 1.5 mm sheet, 20 mm legs, 15 mm wide, 2 mm inner bend radius, Ø5 hole; exercises the hexahedral sweep.            |
 
 Both are independently specified, axis-aligned OCC solids, not meshes, and MIT-licensed original
 fixture sources. The generator declares each file's length unit, because Gmsh's STEP writer omits

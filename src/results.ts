@@ -422,6 +422,7 @@ function fieldUnits(name: string): string | undefined {
   if (lower === 'temperature') return 'K';
   if (lower.startsWith('temperature flux')) return 'W/m2';
   if (lower === 'displacement') return 'm';
+  if (lower === 'displacement loads') return 'N';
   if (lower === 'stress' || lower === 'vonmises' || lower.startsWith('stress_')) return 'Pa';
   if (lower === 'strain') return '1';
   if (lower === 'potential') return 'V';
@@ -429,6 +430,19 @@ function fieldUnits(name: string): string | undefined {
   if (lower === 'pressure') return 'Pa';
   return undefined;
 }
+
+// VTK cell type -> node count for the element families the meshes produce:
+// tet4/tri3, tet10/tri6, hex8/quad4, hex20/quad8.
+const VTK_CELL_NODES: Record<number, number> = {
+  10: 4,
+  5: 3,
+  24: 10,
+  22: 6,
+  12: 8,
+  9: 4,
+  25: 20,
+  23: 8,
+};
 
 // Narrow validator for the ASCII VTU emitted by the generated SIF, not a
 // general XML/VTK reader. Reject external entities, appended/binary payloads.
@@ -496,11 +510,11 @@ export function parseVtu(
   );
   let previous = 0;
   offsets.forEach((offset, i) => {
-    const size = types[i] === 10 ? 4 : types[i] === 5 ? 3 : undefined;
+    const size = VTK_CELL_NODES[types[i]!];
     requireThat(
       size && offset - previous === size,
       'malformed_results',
-      'Expected linear tetrahedra/triangles in VTU.',
+      'Expected tetrahedral/hexahedral cells (linear or quadratic) and their faces in VTU.',
     );
     previous = offset;
   });
@@ -600,7 +614,15 @@ export function pointField(vtu: ParsedVtu, name: string): VtuField {
 
 // Structural summaries are isolated from solver scalars: only explicitly
 // emitted nodal displacement and stress arrays are summarized here.
-export function parseStaticStructuralVtuMetrics(vtu: ParsedVtu, source: ArtifactRef) {
+export function parseStaticStructuralVtuMetrics(
+  vtu: ParsedVtu,
+  source: ArtifactRef,
+  options: { locations?: boolean } = {},
+) {
+  // Point coordinates are model coordinates only when the solver did not
+  // displace the mesh (cases with solver controls); otherwise omit locations.
+  const at = (index: number) =>
+    options.locations ? { location: [0, 1, 2].map((axis) => vtu.points[3 * index + axis]!) } : {};
   const displacement = pointField(vtu, 'displacement');
   requireThat(
     displacement.components === 3 && displacement.values.length === 3 * vtu.pointCount,
@@ -618,6 +640,7 @@ export function parseStaticStructuralVtuMetrics(vtu: ParsedVtu, source: Artifact
     units: string,
     method: string,
     modes: string[],
+    pointValues = false,
   ) => {
     requireThat(
       values.length > 0 && values.every(Number.isFinite),
@@ -640,6 +663,7 @@ export function parseStaticStructuralVtuMetrics(vtu: ParsedVtu, source: Artifact
       units,
       method: `${method} ${mode}`,
       source,
+      ...(pointValues && mode !== 'mean' ? at(values.indexOf(mode === 'min' ? min : max)) : {}),
     }));
   };
   const stress = [...vtu.pointFields, ...vtu.cellFields].find(
@@ -662,6 +686,7 @@ export function parseStaticStructuralVtuMetrics(vtu: ParsedVtu, source: Artifact
       'm',
       'VTU point displacement Euclidean magnitude; unweighted nodal',
       ['min', 'max', 'mean'],
+      true,
     ),
     ...summaries(
       'stress_xx',
@@ -691,8 +716,103 @@ export function parseStaticStructuralVtuMetrics(vtu: ParsedVtu, source: Artifact
         'Pa',
         `VTU ${vm.association} von Mises stress; unweighted sample`,
         ['max'],
+        vm.association === 'point',
       ),
     );
   }
   return result;
+}
+
+/**
+ * Reaction forces on constrained surfaces from Elmer's nodal "displacement
+ * loads" (residual K·u − f with the Dirichlet rows kept). On constrained nodes
+ * this is the force the support exerts on the part; summed over all of them it
+ * balances the applied load.
+ *
+ * VTU points follow the native node order (ids 1..n in mesh.nodes); that is
+ * verified against coordinates before any node is attributed to a surface.
+ */
+export function parseReactionForces(
+  vtu: ParsedVtu,
+  nodesFile: string,
+  boundaryFile: string,
+  constrained: { group: number; name: string }[],
+  source: ArtifactRef,
+) {
+  const loads = pointField(vtu, 'displacement loads');
+  requireThat(
+    loads.components === 3 && loads.values.length === 3 * vtu.pointCount,
+    'malformed_results',
+    'Displacement loads must contain three finite values per mesh point.',
+  );
+  const nodes = nodesFile.trim().split(/\r?\n/);
+  requireThat(
+    nodes.length === vtu.pointCount,
+    'malformed_results',
+    'VTU/native node count mismatch.',
+  );
+  let extent = 0;
+  for (const value of vtu.points) extent = Math.max(extent, Math.abs(value));
+  nodes.forEach((line, index) => {
+    const row = line.trim().split(/\s+/).map(Number);
+    const matches =
+      row[0] === index + 1 &&
+      [0, 1, 2].every(
+        (axis) =>
+          Math.abs(row[2 + axis]! - vtu.points[3 * index + axis]!) <= 1e-6 * Math.max(extent, 1e-9),
+      );
+    requireThat(
+      matches,
+      'malformed_results',
+      'VTU points do not follow the native node order; reaction forces cannot be attributed.',
+    );
+  });
+  const wanted = new Map(constrained.map((item) => [item.group, item.name]));
+  const byGroup = new Map<number, Set<number>>();
+  for (const line of boundaryFile.trim().split(/\r?\n/).filter(Boolean)) {
+    const row = line.trim().split(/\s+/).map(Number);
+    if (!wanted.has(row[1]!)) continue;
+    const set = byGroup.get(row[1]!) ?? new Set<number>();
+    for (const node of row.slice(5)) set.add(node - 1);
+    byGroup.set(row[1]!, set);
+  }
+  const sum = (indexes: Iterable<number>) => {
+    const total = [0, 0, 0];
+    for (const index of indexes)
+      for (const axis of [0, 1, 2]) total[axis]! += loads.values[3 * index + axis]!;
+    requireThat(total.every(Number.isFinite), 'malformed_results', 'Nonfinite reaction force.');
+    return total as [number, number, number];
+  };
+  const entries = (suffix: string, total: [number, number, number], method: string) => [
+    ...(['x', 'y', 'z'] as const).map((axis, i) => ({
+      name: `reaction_force_${axis}${suffix}`,
+      value: total[i]!,
+      units: 'N',
+      method,
+      source,
+    })),
+    {
+      name: `reaction_force_magnitude${suffix}`,
+      value: Math.hypot(...total),
+      units: 'N',
+      method,
+      source,
+    },
+  ];
+  const all = new Set<number>();
+  for (const set of byGroup.values()) for (const index of set) all.add(index);
+  return [
+    ...entries(
+      '',
+      sum(all),
+      'Sum of Elmer nodal displacement loads over every node on fixed or prescribed-displacement surfaces (each node once), step-world-si axes',
+    ),
+    ...constrained.flatMap((item) =>
+      entries(
+        `:${item.name}`,
+        sum(byGroup.get(item.group) ?? []),
+        `Sum of Elmer nodal displacement loads over the nodes of surface selection '${item.name}' (nodes shared with another constrained surface count in both), step-world-si axes`,
+      ),
+    ),
+  ];
 }

@@ -21,6 +21,8 @@ import {
   preparedStudySchema,
   studySchema,
   workerMeshSchema,
+  DEFAULT_SWEEP_LAYERS,
+  elementTypeOf,
   type ArtifactRef,
   type Case,
   type Mesh,
@@ -31,7 +33,7 @@ import {
   type LaminarFlowConfig,
   type Thermal,
 } from './schemas.js';
-import { meshFiles, validateConversion, validateGroups } from './mesh.js';
+import { ELEMENT_DESCRIPTIONS, meshFiles, validateConversion, validateGroups } from './mesh.js';
 import { runProcess, termination, type ProcessResult } from './process.js';
 import {
   necessaryStudyCondition,
@@ -46,6 +48,7 @@ import {
   parseLaminarFlowConvergence,
   parseScalars,
   parseModalEigenvalues,
+  parseReactionForces,
   parseTransientScalars,
   parseVtu,
 } from './results.js';
@@ -213,6 +216,10 @@ const OBSERVATION_DIMENSIONS: Readonly<Record<string, string>> = {
   stress_xx_max: 'pressure',
   stress_xx_mean: 'pressure',
   von_mises_stress_max: 'pressure',
+  reaction_force_x: 'force',
+  reaction_force_y: 'force',
+  reaction_force_z: 'force',
+  reaction_force_magnitude: 'force',
   potential_min: 'potential',
   potential_max: 'potential',
   potential_mean: 'potential',
@@ -251,7 +258,7 @@ export class Simulation {
       ),
     );
   }
-  async worker(dir: string, request: object, signal?: AbortSignal) {
+  async worker(dir: string, request: object, signal?: AbortSignal, timeoutMs?: number) {
     await this.artifacts.put(
       dir,
       'request.json',
@@ -264,15 +271,30 @@ export class Simulation {
       [worker, 'request.json', 'response.json'],
       dir,
       'gmsh',
-      this.settings.timeoutMs,
+      timeoutMs ?? this.settings.timeoutMs,
       signal,
     );
     const logs = await this.logs(dir, 'gmsh');
     const failure = termination(process, 'worker_failed');
-    if (failure)
-      throw new SimulationError(failure, 'Gmsh worker failed; inspect its retained logs.', {
-        logs,
-      });
+    if (failure) {
+      // The worker reports geometry/mesh refusals as one ValueError line; pass
+      // that explanation on instead of only pointing at the logs.
+      const reason =
+        failure === 'process_failed'
+          ? process.stderr
+              .split(/\r?\n/)
+              .map((line) => line.match(/^(?:\w+\.)?(?:SweepError|ValueError): (.+)$/)?.[1])
+              .filter((line): line is string => line !== undefined)
+              .at(-1)
+          : undefined;
+      throw new SimulationError(
+        failure,
+        reason
+          ? `Gmsh worker failed: ${reason.slice(0, 600)}`
+          : 'Gmsh worker failed; inspect its retained logs.',
+        { logs },
+      );
+    }
     let response: unknown;
     try {
       response = JSON.parse(
@@ -458,6 +480,70 @@ export class Simulation {
         path: data.code === 'invalid_study' ? '/selections' : '/model',
         message: data.message,
       });
+    }
+    if (!hasError()) {
+      // Element choices, refinement, solver controls and selection-scoped
+      // observations are checked once here for every physics kind.
+      const structural =
+        study.physics.kind === 'static-structural' || study.physics.kind === 'modal';
+      const dimensionOf = (name: string) =>
+        study.selections.find((selection) => selection.name === name)?.entities[0]?.startsWith('2:')
+          ? 2
+          : 3;
+      const known = new Set(study.selections.map((selection) => selection.name));
+      if (
+        (study.mesh.elementOrder === 2 || study.mesh.elementShape === 'hexahedral') &&
+        !structural
+      )
+        issues.push({
+          severity: 'error',
+          code: 'unsupported_mesh',
+          path: '/mesh',
+          message:
+            'Quadratic and hexahedral elements are available for static-structural and modal studies only; use elementOrder 1 tetrahedra for this physics.',
+        });
+      if (study.solver?.linearSystem !== undefined && !structural)
+        issues.push({
+          severity: 'error',
+          code: 'invalid_study',
+          path: '/solver/linearSystem',
+          message: 'solver.linearSystem applies to static-structural and modal studies only.',
+        });
+      const refined = (study.mesh.refinements ?? []).map((refinement) => refinement.selection);
+      if (
+        new Set(refined).size !== refined.length ||
+        refined.some((name) => !known.has(name) || dimensionOf(name) !== 2)
+      )
+        issues.push({
+          severity: 'error',
+          code: 'invalid_study',
+          path: '/mesh/refinements',
+          message: 'Each mesh refinement must name a distinct surface selection.',
+        });
+      const constrained = new Set(
+        study.physics.kind === 'static-structural'
+          ? study.physics.boundaries
+              .filter(
+                (boundary) =>
+                  boundary.kind === 'fixed-displacement' ||
+                  boundary.kind === 'prescribed-displacement',
+              )
+              .map((boundary) => boundary.selection)
+          : [],
+      );
+      for (const [index, observation] of study.observations.entries())
+        if (
+          observation.selection !== undefined &&
+          (!observation.quantity.startsWith('reaction_force_') ||
+            !constrained.has(observation.selection))
+        )
+          issues.push({
+            severity: 'error',
+            code: 'invalid_study',
+            path: `/observations/${index}/selection`,
+            message:
+              'An observation selection is only valid for reaction-force quantities and must name a fixed- or prescribed-displacement surface selection.',
+          });
     }
     if (
       !hasError() &&
@@ -965,6 +1051,7 @@ export class Simulation {
     controlsInput: unknown,
     groupsInput: unknown,
     signal?: AbortSignal,
+    timeoutMs?: number,
   ) {
     const controls = controlsSchema.parse(controlsInput);
     const groups = z.array(groupSchema).min(1).parse(groupsInput);
@@ -995,8 +1082,15 @@ export class Simulation {
         output: 'mesh.msh',
       },
       signal,
+      timeoutMs,
     );
     const generated = workerMeshSchema.parse(response);
+    requireThat(
+      generated.elementType ===
+        elementTypeOf(controls.elementShape ?? 'tetrahedral', controls.elementOrder ?? 1),
+      'bad_mesh',
+      'Gmsh produced a different element type than requested.',
+    );
     requireThat(
       JSON.stringify(generated.inventory) === JSON.stringify(document.inventory),
       'stale_artifact',
@@ -1007,7 +1101,7 @@ export class Simulation {
       ['14', '2', 'mesh.msh', '-out', 'mesh'],
       dir,
       'elmergrid',
-      this.settings.timeoutMs,
+      timeoutMs ?? this.settings.timeoutMs,
       signal,
     );
     const conversionLogs = await this.logs(dir, 'elmergrid');
@@ -1029,6 +1123,7 @@ export class Simulation {
       (await this.artifacts.verify(gmsh)).toString(),
       contents,
       generated.groups,
+      generated.elementType,
     );
     requireThat(
       correspondence.nodeCount === generated.nodeCount &&
@@ -1060,8 +1155,9 @@ export class Simulation {
       ...correspondence,
       logs: [...logs, ...conversionLogs],
       diagnostics: [
-        'ASCII MSH2.2; linear tetrahedra; native group membership checked by coordinates/connectivity.',
+        `ASCII MSH2.2; ${ELEMENT_DESCRIPTIONS[generated.elementType]}; native group membership checked by coordinates/connectivity.`,
         'SI mesh coordinates. No geometry repair, fragmentation or contact modelling.',
+        ...generated.diagnostics,
       ],
     });
     const artifact = await this.artifacts.put(dir, 'mesh.json', JSON.stringify(mesh), 'json');
@@ -1090,6 +1186,7 @@ export class Simulation {
       (await this.artifacts.verify(mesh.gmsh, 'gmsh-msh')).toString(),
       contents,
       mesh.groups,
+      mesh.elementType ?? 'tet4',
     );
     requireThat(
       JSON.stringify(checked.connectedBodies) === JSON.stringify(mesh.connectedBodies) &&
@@ -1101,7 +1198,7 @@ export class Simulation {
     );
     return { mesh, contents };
   }
-  async configure(meshRef: ArtifactRef, input: unknown) {
+  async configure(meshRef: ArtifactRef, input: unknown, options: { timeoutMs?: number } = {}) {
     const { mesh, contents } = await this.loadMesh(meshRef);
     const physics =
       typeof input === 'object' &&
@@ -1121,6 +1218,7 @@ export class Simulation {
       mesh: meshRef,
       config,
       sif,
+      ...(options.timeoutMs === undefined ? {} : { execution: { timeoutMs: options.timeoutMs } }),
     });
     const artifact = await this.artifacts.put(dir, 'case.json', JSON.stringify(document), 'json');
     return { case: artifact, configuration: document };
@@ -1246,10 +1344,35 @@ export class Simulation {
       'stale_artifact',
       'Model inspection belongs to another STEP revision.',
     );
+    const timeoutMs =
+      study.solver?.timeout === undefined
+        ? undefined
+        : Math.round(study.solver.timeout.value * 1000);
+    const surfaceTags = (name: string) =>
+      study.selections
+        .find((selection) => selection.name === name)!
+        .entities.map((entityId) => Number(entityId.split(':')[1]));
+    const shape = study.mesh.elementShape ?? 'tetrahedral';
     const controls = controlsSchema.parse({
       minSize: study.mesh.minSize,
       maxSize: study.mesh.maxSize,
       units: 'm',
+      ...(study.mesh.elementOrder === 2 ? { elementOrder: 2 } : {}),
+      ...(shape === 'hexahedral'
+        ? {
+            elementShape: shape,
+            layers:
+              study.mesh.throughThicknessLayers ?? DEFAULT_SWEEP_LAYERS[study.mesh.elementOrder],
+          }
+        : {}),
+      ...(study.mesh.refinements?.length
+        ? {
+            refinements: study.mesh.refinements.map((refinement) => ({
+              surfaces: surfaceTags(refinement.selection),
+              size: refinement.size,
+            })),
+          }
+        : {}),
     });
     const selected = new Map<string, { dimension: 2 | 3; entities: number[] }>();
     for (const selection of study.selections) {
@@ -1277,6 +1400,7 @@ export class Simulation {
       controls,
       groups,
       signal,
+      timeoutMs,
     );
     const groupId = new Map(
       study.selections.map((selection, index) => [selection.name, index + 1]),
@@ -1287,8 +1411,21 @@ export class Simulation {
       surfaces: study.selections
         .filter((selection) => selected.get(selection.name)!.dimension === 2)
         .map((selection) => selection.name),
+      linearSystem: study.solver?.linearSystem ?? 'auto',
     });
-    const configured = await this.configure(meshed.mesh, config);
+    const configured = await this.configure(meshed.mesh, config, { timeoutMs });
+    const caseConfig = configured.configuration.config;
+    const solverDiagnostics =
+      (caseConfig.physics === 'static-structural' || caseConfig.physics === 'modal') &&
+      caseConfig.controls
+        ? [
+            `Linear system: ${caseConfig.controls.linearSystem === 'direct' ? 'direct (UMFPACK)' : 'iterative (BiCGStab + ILU1)'}${(study.solver?.linearSystem ?? 'auto') === 'auto' ? ` chosen automatically for ${3 * meshed.metadata.nodeCount} unknowns` : ''}.`,
+          ]
+        : [];
+    const timeoutDiagnostics =
+      timeoutMs === undefined
+        ? []
+        : [`Process timeout ${timeoutMs / 1000} s (study solver.timeout).`];
     requireThat(
       !signal?.aborted,
       'cancelled',
@@ -1298,7 +1435,7 @@ export class Simulation {
       study,
       meshed,
       configured.case,
-      module.diagnostics(study.physics),
+      [...module.diagnostics(study.physics), ...solverDiagnostics, ...timeoutDiagnostics],
       signal,
     );
   }
@@ -1457,6 +1594,8 @@ export class Simulation {
       reason?: string;
       time?: { value: number; units: 's' };
       mode?: number;
+      selection?: string;
+      location?: number[];
     }[] = (prepared?.study.observations ?? [])
       .filter(
         (observation) => !options.observations || options.observations.includes(observation.id),
@@ -1468,7 +1607,9 @@ export class Simulation {
         const summaryName =
           observation.quantity === 'eigenfrequency' && observation.mode
             ? `eigenfrequency_mode_${observation.mode}`
-            : observation.quantity;
+            : observation.selection
+              ? `${observation.quantity}:${observation.selection}`
+              : observation.quantity;
         const summary = run.summaries.find(
           (item) =>
             item.name === summaryName &&
@@ -1484,6 +1625,7 @@ export class Simulation {
           id: observation.id,
           quantity: observation.quantity,
           ...(observation.mode === undefined ? {} : { mode: observation.mode }),
+          ...(observation.selection === undefined ? {} : { selection: observation.selection }),
           status:
             summary && run.status === 'succeeded'
               ? ('available' as const)
@@ -1494,6 +1636,7 @@ export class Simulation {
                 units: summary.units,
                 method: summary.method,
                 evidence: [summary.source],
+                ...(summary.location === undefined ? {} : { location: summary.location }),
                 ...(sampleTime === undefined
                   ? {}
                   : { time: { value: sampleTime, units: 's' as const } }),
@@ -1635,6 +1778,7 @@ export class Simulation {
       'invalid_input',
       'SIF must exactly match the typed, generated configuration.',
     );
+    const timeoutMs = document.execution?.timeoutMs ?? this.settings.timeoutMs;
     const dir = await this.artifacts.directory();
     await mkdir(join(dir, 'mesh'), { mode: 0o700 });
     for (const name of meshFiles)
@@ -1665,7 +1809,7 @@ export class Simulation {
     const abort = new AbortController();
     const entry = { abort, state, done: Promise.resolve() };
     this.active.set(state.runId, entry);
-    entry.done = this.solve(dir, state, document, abort.signal)
+    entry.done = this.solve(dir, state, document, abort.signal, timeoutMs)
       .catch(async () => {
         state.status = 'failed';
         state.error = {
@@ -1677,11 +1821,17 @@ export class Simulation {
       .finally(() => this.active.delete(state.runId));
     return structuredClone(state);
   }
-  private async solve(dir: string, state: Run, document: Case, signal: AbortSignal) {
+  private async solve(
+    dir: string,
+    state: Run,
+    document: Case,
+    signal: AbortSignal,
+    timeoutMs = this.settings.timeoutMs,
+  ) {
     try {
       await this.artifacts.verify(state.case, 'json');
       await this.artifacts.verify(state.sif, 'elmer-sif');
-      await this.loadMesh(document.mesh);
+      const loaded = await this.loadMesh(document.mesh);
       state.status = 'running';
       state.startedAt = new Date().toISOString();
       await this.persist(dir, state);
@@ -1690,7 +1840,7 @@ export class Simulation {
         ['case.sif'],
         dir,
         'solver',
-        this.settings.timeoutMs,
+        timeoutMs,
         signal,
       );
       state.logs = await this.logs(dir, 'solver');
@@ -1699,7 +1849,7 @@ export class Simulation {
         exitCode: result.exitCode,
         signal: result.signal,
         termination: result.status,
-        timeoutMs: this.settings.timeoutMs,
+        timeoutMs,
       };
       const failed = termination(result);
       // Keep generated outputs even when termination failed. Do not publish
@@ -1842,7 +1992,32 @@ export class Simulation {
           ...(frameTime === undefined ? {} : { time: { value: frameTime, units: 's' as const } }),
         });
         if (resultModule.metrics)
-          summaries = [...summaries, ...resultModule.metrics(vtu, artifact, frameTime)];
+          summaries = [
+            ...summaries,
+            ...resultModule.metrics(vtu, artifact, frameTime, document.config),
+          ];
+        if (structuralConfig?.controls) {
+          const constrained = structuralConfig.boundaries
+            .filter(
+              (boundary) =>
+                boundary.kind === 'fixed-displacement' ||
+                boundary.kind === 'prescribed-displacement',
+            )
+            .map((boundary) => ({
+              group: boundary.group,
+              name: loaded.mesh.groups.find((group) => group.id === boundary.group)!.name,
+            }));
+          summaries = [
+            ...summaries,
+            ...parseReactionForces(
+              vtu,
+              loaded.contents['mesh.nodes'],
+              loaded.contents['mesh.boundary'],
+              constrained,
+              artifact,
+            ),
+          ];
+        }
       }
       await this.artifacts.verify(state.case, 'json');
       await this.artifacts.verify(state.sif, 'elmer-sif');
@@ -1863,7 +2038,9 @@ export class Simulation {
           : dcConfig
             ? 'Exit 0; one finite nodal potential value per VTU point validated; prescribed-potential system solved with natural zero-current flux on insulated surfaces.'
             : structuralConfig
-              ? 'Exit 0; finite nodal displacement and stress fields validated in the single static VTU; linear solver abort-on-nonconvergence enabled.'
+              ? structuralConfig.controls?.linearSystem === 'direct'
+                ? 'Exit 0; finite nodal displacement, stress and reaction-load fields validated in the single static VTU; direct (UMFPACK) factorization.'
+                : 'Exit 0; finite nodal displacement and stress fields validated in the single static VTU; linear solver abort-on-nonconvergence enabled.'
               : transientConfig
                 ? 'Exit 0, exactly one finite scalar sample and VTU per requested timestep, positive temperature convergence flag at every step, and linear abort-on-nonconvergence enabled.'
                 : 'Exit 0, no fatal/nonconvergence diagnostics, finite VTU and scalars, positive Temperature NonlinConverged flag; linear abort-on-nonconvergence enabled.';

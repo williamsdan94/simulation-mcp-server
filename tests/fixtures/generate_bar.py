@@ -95,7 +95,80 @@ def write(path: Path, unit: str) -> None:
     print(f"  {path.name}: {described}")
 
 
+# Sheet-metal fixtures for the quadratic/hexahedral structural tests, in millimetres.
+STRIP = (60.0, 6.0, 2.0)  # cantilever strip: length, width, thickness
+BRACKET = {  # bent L bracket: leg length, width, thickness, inner bend radius, hole radius
+    "leg": 20.0,
+    "width": 15.0,
+    "thickness": 1.5,
+    "inner_radius": 2.0,
+    "hole_radius": 2.5,
+}
+
+
+def write_strip(path: Path) -> None:
+    """A flat strip for the cantilever bending benchmark (60 x 6 x 2 mm)."""
+    gmsh.initialize()
+    try:
+        gmsh.model.add("cantilever_strip")
+        gmsh.model.occ.addBox(0, 0, 0, *STRIP)
+        gmsh.model.occ.synchronize()
+        gmsh.write(str(path))
+    finally:
+        gmsh.finalize()
+    declare_length_unit(path, "MM")
+    print(f"  {path.name}: {' x '.join(f'{v:g}' for v in STRIP)} mm strip")
+
+
+def write_bracket(path: Path) -> None:
+    """A bent sheet L bracket with a bend radius and a hole in the horizontal leg.
+
+    The XZ profile is extruded along +Y. Horizontal leg: z in [0, t], x from 0 to the
+    bend; the bend centre is (leg, inner + t); vertical leg outer face at x = leg + inner + t.
+    """
+    leg, width, t = BRACKET["leg"], BRACKET["width"], BRACKET["thickness"]
+    inner, hole = BRACKET["inner_radius"], BRACKET["hole_radius"]
+    outer = inner + t
+    gmsh.initialize()
+    try:
+        gmsh.model.add("bent_bracket")
+        occ = gmsh.model.occ
+        p = [
+            occ.addPoint(0, 0, 0),
+            occ.addPoint(leg, 0, 0),
+            occ.addPoint(leg + outer, 0, outer),
+            occ.addPoint(leg + outer, 0, outer + leg),
+            occ.addPoint(leg + inner, 0, outer + leg),
+            occ.addPoint(leg + inner, 0, outer),
+            occ.addPoint(leg, 0, t),
+            occ.addPoint(0, 0, t),
+        ]
+        center = occ.addPoint(leg, 0, outer)
+        curves = [
+            occ.addLine(p[0], p[1]),
+            occ.addCircleArc(p[1], center, p[2]),
+            occ.addLine(p[2], p[3]),
+            occ.addLine(p[3], p[4]),
+            occ.addLine(p[4], p[5]),
+            occ.addCircleArc(p[5], center, p[6]),
+            occ.addLine(p[6], p[7]),
+            occ.addLine(p[7], p[0]),
+        ]
+        profile = occ.addPlaneSurface([occ.addCurveLoop(curves)])
+        body = [e for e in occ.extrude([(2, profile)], 0, width, 0) if e[0] == 3]
+        cutter = occ.addCylinder(leg / 2, width / 2, -1, 0, 0, t + 2, hole)
+        occ.cut(body, [(3, cutter)])
+        occ.synchronize()
+        gmsh.write(str(path))
+    finally:
+        gmsh.finalize()
+    declare_length_unit(path, "MM")
+    print(f"  {path.name}: bent L bracket, t = {t:g} mm, inner radius {inner:g} mm")
+
+
 directory = Path(__file__).parent
 write(directory / "bar.step", "MM")
 write(directory / "bar-inch.step", "INCH")
-print(f"wrote bar.step and bar-inch.step in {directory}")
+write_strip(directory / "strip.step")
+write_bracket(directory / "bracket.step")
+print(f"wrote bar.step, bar-inch.step, strip.step and bracket.step in {directory}")

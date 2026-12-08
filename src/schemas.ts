@@ -333,33 +333,55 @@ export const laminarFlowConfigSchema = z.strictObject({
 });
 export type LaminarFlowConfig = z.infer<typeof laminarFlowConfigSchema>;
 const triple = z.tuple([z.number(), z.number(), z.number()]);
-export const inventorySchema = z.strictObject({
-  protocol: z.literal(1),
-  gmshVersion: z.string(),
-  sourceUnits: z.enum(['m', 'mm', 'cm', 'um', 'in', 'ft', 'mil']),
-  scaleToMeters: z.number().positive(),
-  idScheme: z.literal('gmsh-occ-import-v1'),
-  frame: z.strictObject({
-    id: z.literal('step-world-si'),
-    units: z.literal('m'),
-    origin: triple,
-    axes: z.tuple([triple, triple, triple]),
-    handedness: z.literal('right'),
-  }),
-  entities: z.array(
-    z.strictObject({
-      dimension: z.union([z.literal(2), z.literal(3)]),
-      tag: z.number().int().positive(),
-      label: z.string(),
-      bounds: z.tuple([z.number(), z.number(), z.number(), z.number(), z.number(), z.number()]),
-      center: triple,
-      measure: z.number().positive(),
-      measureUnits: z.enum(['m2', 'm3']),
-      adjacentVolumes: z.array(z.number().int()),
+// Inventory documents use tuples internally. Advertised output schemas use
+// fixed-length arrays instead: Zod renders tuples as draft 2020-12
+// `prefixItems` + `items: false`, which draft-07 validators (common in MCP
+// clients) read as "no items allowed" and so reject every inspect_model result.
+const fixedNumbers = (length: number) => z.array(z.number()).length(length);
+function inventoryShape<V3 extends z.ZodType, V6 extends z.ZodType, A extends z.ZodType>(
+  vector: V3,
+  box: V6,
+  axes: A,
+) {
+  return z.strictObject({
+    protocol: z.literal(1),
+    gmshVersion: z.string(),
+    sourceUnits: z.enum(['m', 'mm', 'cm', 'um', 'in', 'ft', 'mil']),
+    scaleToMeters: z.number().positive(),
+    idScheme: z.literal('gmsh-occ-import-v1'),
+    frame: z.strictObject({
+      id: z.literal('step-world-si'),
+      units: z.literal('m'),
+      origin: vector,
+      axes,
+      handedness: z.literal('right'),
     }),
-  ),
-  diagnostics: z.array(z.string()),
-});
+    entities: z.array(
+      z.strictObject({
+        dimension: z.union([z.literal(2), z.literal(3)]),
+        tag: z.number().int().positive(),
+        label: z.string(),
+        bounds: box,
+        center: vector,
+        measure: z.number().positive(),
+        measureUnits: z.enum(['m2', 'm3']),
+        adjacentVolumes: z.array(z.number().int()),
+      }),
+    ),
+    diagnostics: z.array(z.string()),
+  });
+}
+export const inventorySchema = inventoryShape(
+  triple,
+  z.tuple([z.number(), z.number(), z.number(), z.number(), z.number(), z.number()]),
+  z.tuple([triple, triple, triple]),
+);
+/** Wire form of {@link inventorySchema} for advertised tool output schemas. */
+export const inventoryWireSchema = inventoryShape(
+  fixedNumbers(3),
+  fixedNumbers(6),
+  z.array(fixedNumbers(3)).length(3),
+);
 export type Inventory = z.infer<typeof inventorySchema>;
 export const workerMeshSchema = z.strictObject({
   protocol: z.literal(1),

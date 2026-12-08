@@ -1,5 +1,5 @@
 import { mkdir, readdir, rename, stat, writeFile } from 'node:fs/promises';
-import { basename, join } from 'node:path';
+import { basename, isAbsolute, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { z } from 'zod';
 import { onAbort } from './abort.js';
@@ -284,6 +284,9 @@ export class Simulation {
     return { response, logs };
   }
   async inspect(input: { uri?: string; source?: ArtifactRef }, signal?: AbortSignal) {
+    // The tool accepts a file: URI or an absolute local path.
+    if (input.uri !== undefined && !input.uri.startsWith('file:') && isAbsolute(input.uri))
+      input = { ...input, uri: pathToFileURL(input.uri).href };
     requireThat(
       Boolean(input.uri) !== Boolean(input.source),
       'invalid_input',

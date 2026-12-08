@@ -155,3 +155,18 @@ it('rejects studies that violate necessary physics conditions', async () => {
     await sim.close();
   }
 }, 60_000);
+
+it('inspects a STEP file given as an absolute local path', async () => {
+  const sim = await service();
+  try {
+    const byPath = await sim.inspect({ uri: fixture });
+    const byUri = await sim.inspect({ uri: pathToFileURL(fixture).href });
+    expect(byPath.source.revision).toBe(byUri.source.revision);
+    expect(byPath.inventory).toEqual(byUri.inventory);
+    await expect(sim.inspect({ uri: 'relative/bar.step' })).rejects.toMatchObject({
+      code: 'invalid_input',
+    });
+  } finally {
+    await sim.close();
+  }
+});

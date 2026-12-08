@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { expect, it } from 'vitest';
+import { z } from 'zod';
 import { helpDocument } from '../src/catalog.js';
 import { TOOL_REGISTRY } from '../src/tools.js';
 import { service } from './helpers.js';
@@ -173,4 +174,45 @@ it('bounds the job wait window on inspect_job', () => {
 it('teaches the wait pattern in the tool description and help rules', () => {
   expect(tool('inspect_job').description).toContain('waitMs');
   expect(helpDocument().rules.join(' ')).toContain('waitMs');
+});
+
+// Draft-07 validators (used by many MCP clients) treat draft 2020-12 tuple
+// keywords as "items: false" = no items allowed, so a tuple anywhere in an
+// advertised output schema makes every real result fail client-side validation.
+it('advertises output schemas without draft 2020-12 tuple keywords', () => {
+  const offenders: string[] = [];
+  const visit = (node: unknown, path: string) => {
+    if (Array.isArray(node)) node.forEach((item, index) => visit(item, `${path}/${index}`));
+    else if (node && typeof node === 'object') {
+      const record = node as Record<string, unknown>;
+      if ('prefixItems' in record || record.items === false) offenders.push(path);
+      for (const [key, value] of Object.entries(record)) visit(value, `${path}/${key}`);
+    }
+  };
+  for (const entry of TOOL_REGISTRY)
+    visit(z.toJSONSchema(entry.outputSchema, { io: 'output' }), entry.name);
+  expect(offenders).toEqual([]);
+});
+
+it('inspect_model output accepts a real inventory with vectors and bounds', () => {
+  accepts('inspect_model', {
+    source: { ...artifact, format: 'step', units: 'mm' },
+    inspection: artifact,
+    inventory: {
+      ...inventory,
+      entities: [
+        {
+          dimension: 2,
+          tag: 1,
+          label: '',
+          bounds: [0, 0, 0, 0.01, 0.01, 0],
+          center: [0.005, 0.005, 0],
+          measure: 1e-4,
+          measureUnits: 'm2',
+          adjacentVolumes: [1],
+        },
+      ],
+    },
+    logs: [],
+  });
 });

@@ -2,7 +2,7 @@ import { z } from 'zod';
 import {
   artifactSchema,
   id,
-  inventorySchema,
+  inventoryWireSchema,
   jobSchema,
   operationJobSchema,
   preparationJobSchema,
@@ -218,7 +218,7 @@ export const TOOL_REGISTRY: ToolDefinition[] = [
     outputSchema: z.strictObject({
       source: artifactSchema,
       inspection: artifactSchema,
-      inventory: inventorySchema,
+      inventory: inventoryWireSchema,
       logs: z.array(artifactSchema),
     }),
     annotations: WRITE,

@@ -1,4 +1,5 @@
 import { requireThat } from './errors.js';
+import { requiresCalculix } from './calculix.js';
 import { assertGroupCoverage } from './validate.js';
 import {
   modalSchema,
@@ -27,7 +28,10 @@ export function resolveSolverControls(
 ): SolverControls | undefined {
   if (!controls || controls.linearSystem !== 'auto') return controls;
   const unknowns = 3 * (mesh.nodeCount ?? Number.POSITIVE_INFINITY);
-  return { linearSystem: unknowns <= AUTO_DIRECT_UNKNOWNS ? 'direct' : 'iterative' };
+  return {
+    ...controls,
+    linearSystem: unknowns <= AUTO_DIRECT_UNKNOWNS ? 'direct' : 'iterative',
+  };
 }
 
 // Iterative tolerance is relative (||r||/||b||). The legacy 1e-10 stagnates
@@ -68,13 +72,55 @@ export function normalizeStaticStructural(
     'invalid_physics',
     'Boundary conditions must uniquely cover every surface group; use free explicitly.',
   );
+  requireThat(
+    !(config.controls?.backend === 'elmer' && requiresCalculix(config)),
+    'invalid_physics',
+    'nlgeom, orthotropic materials, plasticity, and contacts require solver.backend "calculix" or "auto".',
+  );
+  for (const contact of config.contacts ?? []) {
+    requireThat(
+      surfaces.includes(contact.slaveGroup) && surfaces.includes(contact.masterGroup),
+      'invalid_physics',
+      'Contact slave and master must reference valid surface groups.',
+    );
+    requireThat(
+      contact.slaveGroup !== contact.masterGroup,
+      'invalid_physics',
+      'Contact slave and master must be distinct surface groups.',
+    );
+  }
   const fixed = new Set(
+    config.boundaries
+      .filter((b) => b.kind === 'fixed-displacement' || b.kind === 'prescribed-displacement')
+      .flatMap((b) => mesh.boundaryBodies[b.group] ?? []),
+  );
+  // Union components that are linked by a tie or contact pair so a body held
+  // against a fixed support by contact is not rejected as unconstrained.
+  const components = mesh.connectedBodies.map((c) => new Set(c));
+  const mergeBodies = (a: number[], b: number[]) => {
+    const involved = new Set([...a, ...b]);
+    const matching = components.filter((c) => [...c].some((body) => involved.has(body)));
+    if (matching.length <= 1) return;
+    const primary = matching[0]!;
+    for (const other of matching.slice(1)) {
+      for (const body of other) primary.add(body);
+      components.splice(components.indexOf(other), 1);
+    }
+  };
+  for (const contact of config.contacts ?? []) {
+    mergeBodies(
+      mesh.boundaryBodies[contact.slaveGroup] ?? [],
+      mesh.boundaryBodies[contact.masterGroup] ?? [],
+    );
+  }
+  const strictFixed = new Set(
     config.boundaries
       .filter((b) => b.kind === 'fixed-displacement')
       .flatMap((b) => mesh.boundaryBodies[b.group] ?? []),
   );
+  const constrainedBodies = config.contacts?.length ? fixed : strictFixed;
   requireThat(
-    mesh.connectedBodies.every((component) => component.some((body) => fixed.has(body))),
+    components.every((component) => [...component].some((body) => constrainedBodies.has(body))),
     'invalid_physics',
     'Each disconnected body component requires a fixed-displacement boundary.',
   );
@@ -96,10 +142,14 @@ export function generateStaticStructuralSif(config: StaticStructural): string {
     )
     .join('\n\n');
   const materials = config.materials
-    .map(
-      (m, i) =>
-        `Material ${i + 1}\n  Youngs Modulus = Real ${m.youngsModulus.value}\n  Poisson Ratio = Real ${m.poissonRatio}\nEnd\n\n`,
-    )
+    .map((m, i) => {
+      requireThat(
+        m.model !== 'orthotropic-linear-elastic',
+        'invalid_physics',
+        'Elmer does not support orthotropic materials; use solver.backend "calculix" or "auto".',
+      );
+      return `Material ${i + 1}\n  Youngs Modulus = Real ${m.youngsModulus.value}\n  Poisson Ratio = Real ${m.poissonRatio}\nEnd\n\n`;
+    })
     .join('');
   const boundaries = config.boundaries
     .map((b, i) => {
@@ -138,6 +188,11 @@ export function normalizeModal(input: unknown, mesh: StructuralMeshContext): Mod
     surfaces,
     'Modal boundary conditions must uniquely cover every surface group; use free explicitly.',
   );
+  requireThat(
+    !(config.controls?.backend === 'elmer' && requiresCalculix(config)),
+    'invalid_physics',
+    'Orthotropic modal materials require solver.backend "calculix" or "auto".',
+  );
   const fixed = new Set(
     config.boundaries
       .filter((boundary) => boundary.kind === 'fixed-displacement')
@@ -165,10 +220,14 @@ export function generateModalSif(config: Modal): string {
     )
     .join('\n\n');
   const materials = config.materials
-    .map(
-      (material, index) =>
-        `Material ${index + 1}\n  Youngs Modulus = Real ${material.youngsModulus.value}\n  Poisson Ratio = Real ${material.poissonRatio}\n  Density = Real ${material.density.value}\nEnd`,
-    )
+    .map((material, index) => {
+      requireThat(
+        material.model !== 'orthotropic-linear-elastic',
+        'invalid_physics',
+        'Elmer does not support orthotropic modal materials; use solver.backend "calculix" or "auto".',
+      );
+      return `Material ${index + 1}\n  Youngs Modulus = Real ${material.youngsModulus.value}\n  Poisson Ratio = Real ${material.poissonRatio}\n  Density = Real ${material.density.value}\nEnd`;
+    })
     .join('\n\n');
   const boundaries = config.boundaries
     .map(

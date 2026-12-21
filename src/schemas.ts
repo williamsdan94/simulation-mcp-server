@@ -259,16 +259,83 @@ export type Thermal = z.infer<typeof thermalSchema>;
 // Present on cases prepared by this server version. Absent (cases recorded
 // before it) keeps the original SIF byte-for-byte so old artifacts still run.
 export const LINEAR_SYSTEMS = ['auto', 'direct', 'iterative'] as const;
+export const SOLVER_BACKENDS = ['auto', 'elmer', 'calculix'] as const;
+export type SolverBackend = (typeof SOLVER_BACKENDS)[number];
 const solverControlsSchema = z.strictObject({
   linearSystem: z.enum(LINEAR_SYSTEMS),
+  backend: z.enum(SOLVER_BACKENDS).optional(),
+  threads: z.number().int().min(1).max(64).optional(),
 });
 export type SolverControls = z.infer<typeof solverControlsSchema>;
-const structuralMaterialSchema = z.strictObject({
+const plasticityPointSchema = z.strictObject({
+  yieldStress: quantity('Pa', true),
+  plasticStrain: z.number().nonnegative(),
+});
+const plasticitySchema = z
+  .array(plasticityPointSchema)
+  .min(1)
+  .refine(
+    (points) => points[0]!.plasticStrain === 0,
+    'First plasticity point must have plasticStrain = 0.',
+  )
+  .refine(
+    (points) => points.every((p, i) => i === 0 || p.plasticStrain > points[i - 1]!.plasticStrain),
+    'Plastic strains must be strictly increasing.',
+  )
+  .refine(
+    (points) =>
+      points.every((p, i) => i === 0 || p.yieldStress.value >= points[i - 1]!.yieldStress.value),
+    'Yield stress must be non-decreasing with plastic strain.',
+  );
+const orientationSchema = z.strictObject({
+  a: z.array(z.number()).length(3),
+  b: z.array(z.number()).length(3),
+});
+const isotropicStructuralMaterialSchema = z.strictObject({
   group: z.number().int().positive(),
+  model: z.literal('isotropic-linear-elastic').optional(),
   youngsModulus: quantity('Pa', true),
   poissonRatio: z.number().gt(-1).lt(0.45),
+  density: quantity('kg/m3', true).optional(),
+  plasticity: plasticitySchema.optional(),
   reference: materialReferenceField,
 });
+const orthotropicStructuralMaterialSchema = z.strictObject({
+  group: z.number().int().positive(),
+  model: z.literal('orthotropic-linear-elastic'),
+  E1: quantity('Pa', true),
+  E2: quantity('Pa', true),
+  E3: quantity('Pa', true),
+  nu12: z.number().gt(-1).lt(0.5),
+  nu13: z.number().gt(-1).lt(0.5),
+  nu23: z.number().gt(-1).lt(0.5),
+  G12: quantity('Pa', true),
+  G13: quantity('Pa', true),
+  G23: quantity('Pa', true),
+  orientation: orientationSchema.optional(),
+  density: quantity('kg/m3', true).optional(),
+  reference: materialReferenceField,
+});
+const structuralMaterialSchema = z.union([
+  isotropicStructuralMaterialSchema,
+  orthotropicStructuralMaterialSchema,
+]);
+const caseContactSchema = z.discriminatedUnion('kind', [
+  z.strictObject({
+    kind: z.literal('tied'),
+    slaveGroup: z.number().int().positive(),
+    masterGroup: z.number().int().positive(),
+    positionTolerance: quantity('m', true).optional(),
+  }),
+  z.strictObject({
+    kind: z.literal('contact'),
+    slaveGroup: z.number().int().positive(),
+    masterGroup: z.number().int().positive(),
+    behavior: z.enum(['linear', 'hard']).optional(),
+    stiffness: z.number().positive().optional(),
+    friction: z.number().nonnegative().max(10).optional(),
+  }),
+]);
 const structuralBoundarySchema = z.discriminatedUnion('kind', [
   z.strictObject({
     group: z.number().int().positive(),
@@ -293,21 +360,39 @@ export const staticStructuralSchema = z.strictObject({
   physics: z.literal('static-structural'),
   materials: z.array(structuralMaterialSchema).min(1),
   boundaries: z.array(structuralBoundarySchema).min(1),
+  nlgeom: z.boolean().optional(),
+  contacts: z.array(caseContactSchema).optional(),
   controls: solverControlsSchema.optional(),
 });
 export type StaticStructural = z.infer<typeof staticStructuralSchema>;
+const isotropicModalMaterialSchema = z.strictObject({
+  group: z.number().int().positive(),
+  model: z.literal('isotropic-linear-elastic').optional(),
+  youngsModulus: quantity('Pa', true),
+  poissonRatio: z.number().gt(-1).lt(0.45),
+  density: quantity('kg/m3', true),
+  reference: materialReferenceField,
+});
+const orthotropicModalMaterialSchema = z.strictObject({
+  group: z.number().int().positive(),
+  model: z.literal('orthotropic-linear-elastic'),
+  E1: quantity('Pa', true),
+  E2: quantity('Pa', true),
+  E3: quantity('Pa', true),
+  nu12: z.number().gt(-1).lt(0.5),
+  nu13: z.number().gt(-1).lt(0.5),
+  nu23: z.number().gt(-1).lt(0.5),
+  G12: quantity('Pa', true),
+  G13: quantity('Pa', true),
+  G23: quantity('Pa', true),
+  orientation: orientationSchema.optional(),
+  density: quantity('kg/m3', true),
+  reference: materialReferenceField,
+});
 export const modalSchema = z.strictObject({
   physics: z.literal('modal'),
   materials: z
-    .array(
-      z.strictObject({
-        group: z.number().int().positive(),
-        youngsModulus: quantity('Pa', true),
-        poissonRatio: z.number().gt(-1).lt(0.45),
-        density: quantity('kg/m3', true),
-        reference: materialReferenceField,
-      }),
-    )
+    .array(z.union([isotropicModalMaterialSchema, orthotropicModalMaterialSchema]))
     .min(1),
   boundaries: z
     .array(
@@ -598,6 +683,14 @@ export const studySchema = z.strictObject({
     ),
   solver: z
     .strictObject({
+      backend: z.enum(SOLVER_BACKENDS).optional().meta({
+        description:
+          "Static-structural and modal only. 'auto' (default) uses Elmer for linear isotropic studies and CalculiX when nlgeom, orthotropic materials, plasticity, or contacts are present; set 'calculix' or 'elmer' explicitly to override.",
+      }),
+      threads: z.number().int().min(1).max(64).optional().meta({
+        description:
+          'CalculiX only: OpenMP thread count (OMP_NUM_THREADS). Defaults to min(8, available CPUs).',
+      }),
       linearSystem: z.enum(LINEAR_SYSTEMS).optional().meta({
         description:
           "Static-structural and modal only. 'direct' factorizes with UMFPACK (robust; memory grows quickly with size), 'iterative' uses BiCGStab with ILU(1), 'auto' (default) picks direct up to 200000 unknowns and iterative above.",
@@ -714,12 +807,33 @@ export const studySchema = z.strictObject({
       kind: z.literal('static-structural'),
       materials: z
         .array(
-          z.strictObject({
-            selection: selectionName,
-            youngsModulus: quantity('Pa', true),
-            poissonRatio: z.number().gt(-1).lt(0.45),
-            reference: materialReferenceField,
-          }),
+          z.union([
+            z.strictObject({
+              selection: selectionName,
+              model: z.literal('isotropic-linear-elastic').optional(),
+              youngsModulus: quantity('Pa', true),
+              poissonRatio: z.number().gt(-1).lt(0.45),
+              density: quantity('kg/m3', true).optional(),
+              plasticity: plasticitySchema.optional(),
+              reference: materialReferenceField,
+            }),
+            z.strictObject({
+              selection: selectionName,
+              model: z.literal('orthotropic-linear-elastic'),
+              E1: quantity('Pa', true),
+              E2: quantity('Pa', true),
+              E3: quantity('Pa', true),
+              nu12: z.number().gt(-1).lt(0.5),
+              nu13: z.number().gt(-1).lt(0.5),
+              nu23: z.number().gt(-1).lt(0.5),
+              G12: quantity('Pa', true),
+              G13: quantity('Pa', true),
+              G23: quantity('Pa', true),
+              orientation: orientationSchema.optional(),
+              density: quantity('kg/m3', true).optional(),
+              reference: materialReferenceField,
+            }),
+          ]),
         )
         .min(1),
       boundaries: z
@@ -746,18 +860,58 @@ export const studySchema = z.strictObject({
           ]),
         )
         .min(1),
+      nlgeom: z.boolean().optional(),
+      contacts: z
+        .array(
+          z.discriminatedUnion('kind', [
+            z.strictObject({
+              kind: z.literal('tied'),
+              slave: selectionName,
+              master: selectionName,
+              positionTolerance: quantity('m', true).optional(),
+            }),
+            z.strictObject({
+              kind: z.literal('contact'),
+              slave: selectionName,
+              master: selectionName,
+              behavior: z.enum(['linear', 'hard']).optional(),
+              stiffness: z.number().positive().optional(),
+              friction: z.number().nonnegative().max(10).optional(),
+            }),
+          ]),
+        )
+        .optional(),
     }),
     z.strictObject({
       kind: z.literal('modal'),
       materials: z
         .array(
-          z.strictObject({
-            selection: selectionName,
-            youngsModulus: quantity('Pa', true),
-            poissonRatio: z.number().gt(-1).lt(0.45),
-            density: quantity('kg/m3', true),
-            reference: materialReferenceField,
-          }),
+          z.union([
+            z.strictObject({
+              selection: selectionName,
+              model: z.literal('isotropic-linear-elastic').optional(),
+              youngsModulus: quantity('Pa', true),
+              poissonRatio: z.number().gt(-1).lt(0.45),
+              density: quantity('kg/m3', true),
+              reference: materialReferenceField,
+            }),
+            z.strictObject({
+              selection: selectionName,
+              model: z.literal('orthotropic-linear-elastic'),
+              E1: quantity('Pa', true),
+              E2: quantity('Pa', true),
+              E3: quantity('Pa', true),
+              nu12: z.number().gt(-1).lt(0.5),
+              nu13: z.number().gt(-1).lt(0.5),
+              nu23: z.number().gt(-1).lt(0.5),
+              G12: quantity('Pa', true),
+              G13: quantity('Pa', true),
+              G23: quantity('Pa', true),
+              orientation: orientationSchema.optional(),
+              density: quantity('kg/m3', true),
+              reference: materialReferenceField,
+            }),
+          ]),
         )
         .min(1),
       boundaries: z
@@ -945,7 +1099,7 @@ export const solveJobFields = {
   sif: artifactSchema,
   prepared: artifactSchema.optional(),
   solver: z.strictObject({
-    executable: z.literal('ElmerSolver'),
+    executable: z.enum(['ElmerSolver', 'ccx']),
     version: z.string(),
   }),
   execution: z

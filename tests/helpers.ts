@@ -20,6 +20,7 @@ export async function service(overrides: Partial<Settings> = {}, options: Servic
         process.env.SIMULATION_PYTHON ?? (process.platform === 'win32' ? 'python' : 'python3'),
       elmerGrid: process.env.SIMULATION_ELMERGRID ?? 'ElmerGrid',
       elmerSolver: process.env.SIMULATION_ELMERSOLVER ?? 'ElmerSolver',
+      calculix: process.env.SIMULATION_CCX ?? 'ccx',
       timeoutMs: 120000,
       ...overrides,
     },

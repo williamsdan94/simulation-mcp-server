@@ -34,6 +34,8 @@ export type BuildContext = {
   groupId: Map<string, number>;
   surfaces: string[];
   linearSystem: NonNullable<NonNullable<Study['solver']>['linearSystem']>;
+  backend?: NonNullable<Study['solver']>['backend'];
+  threads?: NonNullable<Study['solver']>['threads'];
 };
 
 type SteadyThermalStudy = Extract<StudyPhysics, { kind: 'steady-thermal' }>;
@@ -162,15 +164,43 @@ export const PHYSICS: PhysicsDefinition[] = [
     normalize: normalizeStaticStructural,
     generate: (config) => generateStaticStructuralSif(config as StaticStructural),
     resultField: { name: 'displacement', components: 3 },
-    build: (physics, { groupId, linearSystem }) => ({
+    build: (physics, { groupId, linearSystem, backend, threads }) => ({
       physics: 'static-structural' as const,
-      controls: { linearSystem },
-      materials: physics.materials.map((material) => ({
-        group: groupId.get(material.selection)!,
-        youngsModulus: material.youngsModulus,
-        poissonRatio: material.poissonRatio,
-        ...(material.reference === undefined ? {} : { reference: material.reference }),
-      })),
+      controls: {
+        linearSystem,
+        ...(backend && backend !== 'auto' ? { backend } : {}),
+        ...(threads === undefined ? {} : { threads }),
+      },
+      materials: physics.materials.map((material) => {
+        const group = groupId.get(material.selection)!;
+        if (material.model === 'orthotropic-linear-elastic') {
+          return {
+            group,
+            model: 'orthotropic-linear-elastic' as const,
+            E1: material.E1,
+            E2: material.E2,
+            E3: material.E3,
+            nu12: material.nu12,
+            nu13: material.nu13,
+            nu23: material.nu23,
+            G12: material.G12,
+            G13: material.G13,
+            G23: material.G23,
+            ...(material.orientation === undefined ? {} : { orientation: material.orientation }),
+            ...(material.density === undefined ? {} : { density: material.density }),
+            ...(material.reference === undefined ? {} : { reference: material.reference }),
+          };
+        }
+        return {
+          group,
+          ...(material.model === undefined ? {} : { model: material.model }),
+          youngsModulus: material.youngsModulus,
+          poissonRatio: material.poissonRatio,
+          ...(material.density === undefined ? {} : { density: material.density }),
+          ...(material.plasticity === undefined ? {} : { plasticity: material.plasticity }),
+          ...(material.reference === undefined ? {} : { reference: material.reference }),
+        };
+      }),
       boundaries: physics.boundaries.map((boundary) => {
         const group = groupId.get(boundary.selection)!;
         switch (boundary.kind) {
@@ -192,6 +222,33 @@ export const PHYSICS: PhysicsDefinition[] = [
             };
         }
       }),
+      ...(physics.nlgeom === undefined ? {} : { nlgeom: physics.nlgeom }),
+      ...(physics.contacts === undefined
+        ? {}
+        : {
+            contacts: physics.contacts.map((contact) => {
+              const slaveGroup = groupId.get(contact.slave)!;
+              const masterGroup = groupId.get(contact.master)!;
+              if (contact.kind === 'tied') {
+                return {
+                  kind: 'tied' as const,
+                  slaveGroup,
+                  masterGroup,
+                  ...(contact.positionTolerance === undefined
+                    ? {}
+                    : { positionTolerance: contact.positionTolerance }),
+                };
+              }
+              return {
+                kind: 'contact' as const,
+                slaveGroup,
+                masterGroup,
+                ...(contact.behavior === undefined ? {} : { behavior: contact.behavior }),
+                ...(contact.stiffness === undefined ? {} : { stiffness: contact.stiffness }),
+                ...(contact.friction === undefined ? {} : { friction: contact.friction }),
+              };
+            }),
+          }),
     }),
     diagnostics: () => [
       'Static, isotropic, linear small-strain elasticity; explicit SI material and surface conditions; nodal reaction forces on fixed and prescribed-displacement surfaces.',
@@ -220,16 +277,42 @@ export const PHYSICS: PhysicsDefinition[] = [
     normalize: normalizeModal,
     generate: (config) => generateModalSif(config as Modal),
     resultField: { name: 'temperature', components: 1 },
-    build: (physics, { groupId, linearSystem }) => ({
+    build: (physics, { groupId, linearSystem, backend, threads }) => ({
       physics: 'modal' as const,
-      controls: { linearSystem },
-      materials: physics.materials.map((material) => ({
-        group: groupId.get(material.selection)!,
-        youngsModulus: material.youngsModulus,
-        poissonRatio: material.poissonRatio,
-        density: material.density,
-        ...(material.reference === undefined ? {} : { reference: material.reference }),
-      })),
+      controls: {
+        linearSystem,
+        ...(backend && backend !== 'auto' ? { backend } : {}),
+        ...(threads === undefined ? {} : { threads }),
+      },
+      materials: physics.materials.map((material) => {
+        const group = groupId.get(material.selection)!;
+        if (material.model === 'orthotropic-linear-elastic') {
+          return {
+            group,
+            model: 'orthotropic-linear-elastic' as const,
+            E1: material.E1,
+            E2: material.E2,
+            E3: material.E3,
+            nu12: material.nu12,
+            nu13: material.nu13,
+            nu23: material.nu23,
+            G12: material.G12,
+            G13: material.G13,
+            G23: material.G23,
+            ...(material.orientation === undefined ? {} : { orientation: material.orientation }),
+            density: material.density,
+            ...(material.reference === undefined ? {} : { reference: material.reference }),
+          };
+        }
+        return {
+          group,
+          ...(material.model === undefined ? {} : { model: material.model }),
+          youngsModulus: material.youngsModulus,
+          poissonRatio: material.poissonRatio,
+          density: material.density,
+          ...(material.reference === undefined ? {} : { reference: material.reference }),
+        };
+      }),
       boundaries: physics.boundaries.map((boundary) => {
         const group = groupId.get(boundary.selection)!;
         return boundary.kind === 'fixed-displacement'

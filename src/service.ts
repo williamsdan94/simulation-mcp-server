@@ -1,4 +1,5 @@
-import { mkdir, readdir, rename, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
+import { cpus } from 'node:os';
 import { basename, isAbsolute, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { z } from 'zod';
@@ -43,6 +44,14 @@ import {
   type CaseConfig,
 } from './physics.js';
 import { validatePrescribedBoundaryNodes, type PrescribedBoundaryValues } from './boundaries.js';
+import {
+  calculixFrdToVtu,
+  generateCalculixInp,
+  parseCalculixModalDat,
+  requiresCalculix,
+  usesCalculix,
+  verifyCalculixSta,
+} from './calculix.js';
 import {
   describeVtu,
   parseLaminarFlowConvergence,
@@ -189,6 +198,7 @@ export type Settings = {
   python: string;
   elmerGrid: string;
   elmerSolver: string;
+  calculix?: string;
   timeoutMs: number;
 };
 export type ServiceOptions = { solverRunner?: typeof runProcess };
@@ -509,6 +519,43 @@ export class Simulation {
           path: '/solver/linearSystem',
           message: 'solver.linearSystem applies to static-structural and modal studies only.',
         });
+      if (study.solver?.backend !== undefined && !structural)
+        issues.push({
+          severity: 'error',
+          code: 'invalid_study',
+          path: '/solver/backend',
+          message: 'solver.backend applies to static-structural and modal studies only.',
+        });
+      if (study.solver?.threads !== undefined && !structural)
+        issues.push({
+          severity: 'error',
+          code: 'invalid_study',
+          path: '/solver/threads',
+          message: 'solver.threads applies to static-structural and modal studies only.',
+        });
+      if (
+        (study.physics.kind === 'static-structural' || study.physics.kind === 'modal') &&
+        study.solver?.backend === 'elmer'
+      ) {
+        const needsCcx =
+          study.physics.materials.some((m) => m.model === 'orthotropic-linear-elastic') ||
+          (study.physics.kind === 'static-structural' &&
+            Boolean(
+              study.physics.nlgeom ||
+              study.physics.contacts?.length ||
+              study.physics.materials.some(
+                (m) => 'plasticity' in m && m.plasticity && m.plasticity.length > 0,
+              ),
+            ));
+        if (needsCcx)
+          issues.push({
+            severity: 'error',
+            code: 'invalid_study',
+            path: '/solver/backend',
+            message:
+              'nlgeom, orthotropic materials, plasticity, and contacts require solver.backend "calculix" or "auto".',
+          });
+      }
       const refined = (study.mesh.refinements ?? []).map((refinement) => refinement.selection);
       if (
         new Set(refined).size !== refined.length ||
@@ -730,6 +777,18 @@ export class Simulation {
           'invalid_study',
           'Assign exactly one explicit displacement, traction, or free condition to every surface selection.',
         );
+        if (study.physics.contacts?.length) {
+          requireThat(
+            study.physics.contacts.every(
+              (contact) =>
+                surfaces.includes(contact.slave) &&
+                surfaces.includes(contact.master) &&
+                contact.slave !== contact.master,
+            ),
+            'invalid_study',
+            'Each contact pair must reference two distinct surface selections.',
+          );
+        }
         const observationIds = study.observations.map((item) => item.id);
         const expectedUnits = physicsByStudy(study.physics.kind).observationUnits;
         requireThat(
@@ -1209,10 +1268,15 @@ export class Simulation {
         : 'steady-heat-conduction';
     const module = physicsByCase(physics);
     const config = module.normalize(input, mesh);
-    const sifText = module.generate(config);
+    const isCalculix =
+      (config.physics === 'static-structural' || config.physics === 'modal') &&
+      usesCalculix(config);
+    const sifText = isCalculix ? generateCalculixInp(config, contents) : module.generate(config);
     checkBoundaryNodeConflicts(config, contents['mesh.boundary']);
     const dir = await this.artifacts.directory();
-    const sif = await this.artifacts.put(dir, 'case.sif', sifText, 'elmer-sif');
+    const sif = isCalculix
+      ? await this.artifacts.put(dir, 'case.inp', sifText, 'calculix-inp')
+      : await this.artifacts.put(dir, 'case.sif', sifText, 'elmer-sif');
     const document = caseSchema.parse({
       kind: 'simulation-case-v1',
       mesh: meshRef,
@@ -1412,12 +1476,20 @@ export class Simulation {
         .filter((selection) => selected.get(selection.name)!.dimension === 2)
         .map((selection) => selection.name),
       linearSystem: study.solver?.linearSystem ?? 'auto',
+      ...(study.solver?.backend === undefined ? {} : { backend: study.solver.backend }),
+      ...(study.solver?.threads === undefined ? {} : { threads: study.solver.threads }),
     });
     const configured = await this.configure(meshed.mesh, config, { timeoutMs });
     const caseConfig = configured.configuration.config;
-    const solverDiagnostics =
+    const isCalculix =
       (caseConfig.physics === 'static-structural' || caseConfig.physics === 'modal') &&
-      caseConfig.controls
+      usesCalculix(caseConfig);
+    const solverDiagnostics = isCalculix
+      ? [
+          `Solver backend: CalculiX (ccx, SPOOLES + OpenMP, ${caseConfig.controls?.threads ?? Math.max(1, Math.min(8, cpus().length))} threads)${(study.solver?.backend ?? 'auto') === 'auto' && requiresCalculix(caseConfig) ? ' chosen automatically for nonlinear/orthotropic/contact features' : ''}.`,
+        ]
+      : (caseConfig.physics === 'static-structural' || caseConfig.physics === 'modal') &&
+          caseConfig.controls
         ? [
             `Linear system: ${caseConfig.controls.linearSystem === 'direct' ? 'direct (UMFPACK)' : 'iterative (BiCGStab + ILU1)'}${(study.solver?.linearSystem ?? 'auto') === 'auto' ? ` chosen automatically for ${3 * meshed.metadata.nodeCount} unknowns` : ''}.`,
           ]
@@ -1771,19 +1843,28 @@ export class Simulation {
     const { mesh, contents } = await this.loadMesh(document.mesh);
     const module = physicsByCase(document.config.physics);
     const config = module.normalize(document.config, mesh);
-    const sifText = module.generate(config);
+    const isCalculix =
+      (config.physics === 'static-structural' || config.physics === 'modal') &&
+      usesCalculix(config);
+    const sifText = isCalculix ? generateCalculixInp(config, contents) : module.generate(config);
     checkBoundaryNodeConflicts(config, contents['mesh.boundary']);
     requireThat(
-      (await this.artifacts.verify(document.sif, 'elmer-sif')).toString() === sifText,
+      (
+        await this.artifacts.verify(document.sif, isCalculix ? 'calculix-inp' : 'elmer-sif')
+      ).toString() === sifText,
       'invalid_input',
-      'SIF must exactly match the typed, generated configuration.',
+      isCalculix
+        ? 'CalculiX deck must exactly match the typed, generated configuration.'
+        : 'SIF must exactly match the typed, generated configuration.',
     );
     const timeoutMs = document.execution?.timeoutMs ?? this.settings.timeoutMs;
     const dir = await this.artifacts.directory();
     await mkdir(join(dir, 'mesh'), { mode: 0o700 });
     for (const name of meshFiles)
       await this.artifacts.put(join(dir, 'mesh'), name, contents[name], 'elmer-mesh', 'm');
-    const sif = await this.artifacts.put(dir, 'case.sif', sifText, 'elmer-sif');
+    const sif = isCalculix
+      ? await this.artifacts.put(dir, 'case.inp', sifText, 'calculix-inp')
+      : await this.artifacts.put(dir, 'case.sif', sifText, 'elmer-sif');
     const state: Run = {
       kind: 'solve',
       runId: basename(dir),
@@ -1794,14 +1875,16 @@ export class Simulation {
       source: mesh.source,
       mesh: document.mesh,
       sif,
-      solver: { executable: 'ElmerSolver', version: 'pending solver banner' },
+      solver: { executable: isCalculix ? 'ccx' : 'ElmerSolver', version: 'pending solver banner' },
       logs: [],
       outputs: [],
       results: [],
       summaries: [],
       convergence: 'not evaluated',
       diagnostics: [
-        RUN_DIAGNOSTICS[document.config.physics],
+        isCalculix
+          ? `CalculiX (ccx) ${document.config.physics} run; SI units (m, Pa, N, kg/m3, Hz).`
+          : RUN_DIAGNOSTICS[document.config.physics],
         'Timeout and captured-output bounds are enforced. OS memory/disk quotas are deployment policy, not guaranteed by this server.',
       ],
     };
@@ -1809,7 +1892,11 @@ export class Simulation {
     const abort = new AbortController();
     const entry = { abort, state, done: Promise.resolve() };
     this.active.set(state.runId, entry);
-    entry.done = this.solve(dir, state, document, abort.signal, timeoutMs)
+    entry.done = (
+      isCalculix
+        ? this.solveCalculix(dir, state, document, abort.signal, timeoutMs)
+        : this.solve(dir, state, document, abort.signal, timeoutMs)
+    )
       .catch(async () => {
         state.status = 'failed';
         state.error = {
@@ -2044,6 +2131,144 @@ export class Simulation {
               : transientConfig
                 ? 'Exit 0, exactly one finite scalar sample and VTU per requested timestep, positive temperature convergence flag at every step, and linear abort-on-nonconvergence enabled.'
                 : 'Exit 0, no fatal/nonconvergence diagnostics, finite VTU and scalars, positive Temperature NonlinConverged flag; linear abort-on-nonconvergence enabled.';
+      state.status = 'succeeded';
+    } catch (error) {
+      const data = errorData(error);
+      state.status =
+        data.code === 'timeout' ? 'timeout' : data.code === 'cancelled' ? 'cancelled' : 'failed';
+      state.error = { code: data.code, message: data.message };
+      state.convergence = 'not established';
+    } finally {
+      state.endedAt = new Date().toISOString();
+      await this.persist(dir, state);
+    }
+  }
+  private async solveCalculix(
+    dir: string,
+    state: Run,
+    document: Case,
+    signal: AbortSignal,
+    timeoutMs = this.settings.timeoutMs,
+  ) {
+    try {
+      await this.artifacts.verify(state.case, 'json');
+      await this.artifacts.verify(state.sif, 'calculix-inp');
+      const loaded = await this.loadMesh(document.mesh);
+      const config = document.config;
+      requireThat(
+        config.physics === 'static-structural' || config.physics === 'modal',
+        'invalid_physics',
+        'CalculiX backend supports static-structural and modal studies only.',
+      );
+      const threads = config.controls?.threads ?? Math.max(1, Math.min(8, cpus().length));
+      state.status = 'running';
+      state.startedAt = new Date().toISOString();
+      await this.persist(dir, state);
+      const result = await this.solverRunner(
+        this.settings.calculix ?? 'ccx',
+        ['-i', 'case'],
+        dir,
+        'solver',
+        timeoutMs,
+        signal,
+        undefined,
+        { OMP_NUM_THREADS: String(threads) },
+      );
+      state.logs = await this.logs(dir, 'solver');
+      const verMatch = `${result.stdout}\n${result.stderr}`.match(/Version\s+([\d.]+)/i);
+      state.solver.version = verMatch ? `CalculiX ${verMatch[1]}` : 'CalculiX ccx';
+      state.execution = {
+        exitCode: result.exitCode,
+        signal: result.signal,
+        termination: result.status,
+        timeoutMs,
+      };
+      const failed = termination(result);
+      let collectedBytes = 0;
+      for (const name of ['case.frd', 'case.dat', 'case.sta']) {
+        const path = join(dir, name);
+        try {
+          const info = await stat(path);
+          if (!info.isFile()) continue;
+          requireThat(
+            collectedBytes + info.size <= MAX_OUTPUT_BYTES,
+            'too_large',
+            `Solver outputs exceed the ${MAX_OUTPUT_BYTES / (1024 * 1024 * 1024)} GiB local collection limit.`,
+          );
+          collectedBytes += info.size;
+          state.outputs.push(await this.artifacts.capture(path, 'text'));
+        } catch {
+          // Optional CalculiX file not produced for this step type.
+        }
+      }
+      if (failed)
+        throw new SimulationError(
+          failed,
+          'CalculiX execution failed; inspect retained logs and partial outputs.',
+        );
+      if (config.physics === 'modal') {
+        const datRef = state.outputs.find((r) => r.uri?.endsWith('/case.dat'));
+        requireThat(datRef, 'malformed_results', 'CalculiX did not produce case.dat modal output.');
+        const datText = (await this.artifacts.verify(datRef)).toString();
+        const summaries = parseCalculixModalDat(datText, datRef, config.modes);
+        await this.artifacts.verify(state.case, 'json');
+        await this.artifacts.verify(state.sif, 'calculix-inp');
+        state.results = [];
+        state.summaries = summaries;
+        state.convergence = `Exit 0; exactly ${config.modes} positive, finite CalculiX *FREQUENCY eigenvalues validated (${threads} OpenMP thread(s)).`;
+        state.status = 'succeeded';
+        return;
+      }
+      // Static-structural: verify .sta reached full load, convert .frd -> result.vtu.
+      const staText = await readFile(join(dir, 'case.sta'), 'utf8').catch(() => '');
+      const sta = verifyCalculixSta(staText);
+      const frdText = await readFile(join(dir, 'case.frd'), 'utf8').catch(() => '');
+      requireThat(
+        frdText.length > 0,
+        'malformed_results',
+        'CalculiX did not produce case.frd field output.',
+      );
+      const vtuText = calculixFrdToVtu(frdText, loaded.contents, config);
+      const vtuArtifact = await this.artifacts.put(dir, 'result.vtu', vtuText, 'vtu', 'm');
+      state.outputs.push(vtuArtifact);
+      const resultModule = physicsByCase(config.physics);
+      const vtu = parseVtu(vtuText, resultModule.resultField);
+      const results = [
+        {
+          artifact: vtuArtifact,
+          ...describeVtu(vtu),
+          coordinateUnits: 'm' as const,
+        },
+      ];
+      let summaries = resultModule.metrics
+        ? resultModule.metrics(vtu, vtuArtifact, undefined, config)
+        : [];
+      const constrained = config.boundaries
+        .filter(
+          (boundary) =>
+            boundary.kind === 'fixed-displacement' || boundary.kind === 'prescribed-displacement',
+        )
+        .map((boundary) => ({
+          group: boundary.group,
+          name: loaded.mesh.groups.find((group) => group.id === boundary.group)!.name,
+        }));
+      if (constrained.length > 0) {
+        summaries = [
+          ...summaries,
+          ...parseReactionForces(
+            vtu,
+            loaded.contents['mesh.nodes'],
+            loaded.contents['mesh.boundary'],
+            constrained,
+            vtuArtifact,
+          ),
+        ];
+      }
+      await this.artifacts.verify(state.case, 'json');
+      await this.artifacts.verify(state.sif, 'calculix-inp');
+      state.results = results;
+      state.summaries = summaries;
+      state.convergence = `Exit 0; CalculiX converged to total time ${sta.totalTime} in ${sta.increments} increment(s) (${threads} OpenMP thread(s)); finite nodal displacement, stress, and reaction-load fields validated in VTU.`;
       state.status = 'succeeded';
     } catch (error) {
       const data = errorData(error);

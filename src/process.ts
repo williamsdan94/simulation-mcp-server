@@ -12,7 +12,7 @@ export type ProcessResult = {
   stdout: string;
   stderr: string;
 };
-export function solverEnvironment(): NodeJS.ProcessEnv {
+export function solverEnvironment(overrides?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return {
     ...process.env,
     LANG: 'C',
@@ -20,6 +20,7 @@ export function solverEnvironment(): NodeJS.ProcessEnv {
     OMP_NUM_THREADS: '1',
     OPENBLAS_NUM_THREADS: '1',
     PYTHONDONTWRITEBYTECODE: '1',
+    ...overrides,
   };
 }
 function terminateTree(child: ChildProcess, force = false): void {
@@ -56,6 +57,7 @@ export async function runProcess(
   timeoutMs: number,
   signal?: AbortSignal,
   maxOutputBytes = 64 * 1024 * 1024,
+  envOverrides?: NodeJS.ProcessEnv,
 ): Promise<ProcessResult> {
   let stdoutFile: Awaited<ReturnType<typeof open>> | undefined;
   let stderrFile: Awaited<ReturnType<typeof open>> | undefined;
@@ -76,7 +78,7 @@ export async function runProcess(
   let writes = Promise.resolve();
   const child = spawn(executable, args, {
     cwd,
-    env: solverEnvironment(),
+    env: solverEnvironment(envOverrides),
     shell: false,
     detached: process.platform !== 'win32',
     windowsHide: true,
@@ -147,7 +149,7 @@ export function termination(
   // for benign unknown-keyword warnings under `CHECK KEYWORDS Warn`, so a bare
   // `error:`/`fatal` match would mislabel successful runs.
   if (
-    /\bFATAL ERROR\b|\b(did not converge|failed to converge|not converged)\b/i.test(
+    /\bFATAL ERROR\b|\b(did not converge|failed to converge|not converged)\b|\*ERROR\b/i.test(
       `${result.stdout}\n${result.stderr}`,
     )
   )

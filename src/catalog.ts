@@ -162,7 +162,11 @@ export const PHYSICS_CATALOG: PhysicsHelp[] = [
   {
     kind: 'static-structural',
     available: true,
-    materialModels: ['isotropic-linear-elastic'],
+    materialModels: [
+      'isotropic-linear-elastic',
+      'isotropic-elasto-plastic',
+      'orthotropic-linear-elastic',
+    ],
     boundaryKinds: ['fixed-displacement', 'prescribed-displacement', 'uniform-traction', 'free'],
     quantities: [
       'displacement_magnitude_min',
@@ -179,12 +183,18 @@ export const PHYSICS_CATALOG: PhysicsHelp[] = [
     ],
     controls: [
       'small-strain',
+      'large-deflection (nlgeom via CalculiX)',
       'linear-elastic',
+      'isotropic-plasticity (via CalculiX)',
+      'orthotropic-engineering-constants (via CalculiX)',
+      'tied-and-frictional-contact (via CalculiX)',
       'static',
       'elements: tet4, tet10, hex8, hex20',
+      'backends: auto, elmer, calculix',
       'linear system: auto, direct, iterative',
     ],
     notes: [
+      'solver.backend "auto" (default) uses Elmer for linear isotropic studies and automatically switches to CalculiX (ccx, SPOOLES + OpenMP) when nlgeom, orthotropic-linear-elastic materials, plasticity, or contacts are present; set solver.backend "calculix" or "elmer" explicitly to override, and solver.threads to tune CalculiX OpenMP threads.',
       'mesh.elementOrder 2 gives quadratic elements (tet10, or hex20 with elementShape "hexahedral"); prefer it for bending-dominated parts, where linear tetrahedra are far too stiff.',
       'mesh.elementShape "hexahedral" sweeps hexahedra through a solid of constant thickness (sheet-metal style parts, bends included) with mesh.throughThicknessLayers layers (default 4 for linear, 2 for quadratic). Solids that are not a single constant-thickness sheet fail preparation with an explanation; use tetrahedra for them.',
       'reaction_force_* sum the support forces over every fixed or prescribed-displacement surface (N, model axes); add selection to an observation to restrict it to one such surface. The sum balances the applied loads.',
@@ -305,7 +315,10 @@ export const PHYSICS_CATALOG: PhysicsHelp[] = [
   {
     kind: 'modal',
     available: true,
-    materialModels: ['isotropic-linear-elastic-with-density'],
+    materialModels: [
+      'isotropic-linear-elastic-with-density',
+      'orthotropic-linear-elastic-with-density',
+    ],
     boundaryKinds: ['fixed-displacement', 'free'],
     quantities: ['eigenfrequency'],
     controls: [
@@ -313,6 +326,7 @@ export const PHYSICS_CATALOG: PhysicsHelp[] = [
       'unloaded',
       'up-to-20-modes',
       'elements: tet4, tet10, hex8, hex20',
+      'backends: auto, elmer, calculix',
       'linear system: auto, direct, iterative',
     ],
     materials: [

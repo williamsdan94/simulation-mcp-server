@@ -17,7 +17,7 @@
     },
     "format": {
       "type": "string",
-      "enum": ["step", "gmsh-msh", "elmer-mesh", "vtu", "elmer-sif", "text", "json"],
+      "enum": ["step", "gmsh-msh", "elmer-mesh", "vtu", "elmer-sif", "calculix-inp", "text", "json"],
       "description": "Artifact format."
     },
     "units": {

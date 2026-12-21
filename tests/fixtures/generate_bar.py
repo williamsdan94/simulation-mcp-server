@@ -166,9 +166,25 @@ def write_bracket(path: Path) -> None:
     print(f"  {path.name}: bent L bracket, t = {t:g} mm, inner radius {inner:g} mm")
 
 
+def write_contact_blocks(path: Path) -> None:
+    """Two stacked blocks for frictional contact tests (20x20x10 mm base + 16x16x10 mm top)."""
+    gmsh.initialize()
+    try:
+        gmsh.model.add("contact_blocks")
+        gmsh.model.occ.addBox(0.0, 0.0, 0.0, 20.0, 20.0, 10.0)
+        gmsh.model.occ.addBox(2.0, 2.0, 10.0, 16.0, 16.0, 10.0)
+        gmsh.model.occ.synchronize()
+        gmsh.write(str(path))
+    finally:
+        gmsh.finalize()
+    declare_length_unit(path, "MM")
+    print(f"  {path.name}: 20x20x10 mm + 16x16x10 mm stacked contact blocks")
+
+
 directory = Path(__file__).parent
 write(directory / "bar.step", "MM")
 write(directory / "bar-inch.step", "INCH")
 write_strip(directory / "strip.step")
 write_bracket(directory / "bracket.step")
+write_contact_blocks(directory / "contact-blocks.step")
 print(f"wrote bar.step, bar-inch.step, strip.step and bracket.step in {directory}")

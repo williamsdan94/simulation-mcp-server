@@ -97,6 +97,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.ar
     python: process.env.SIMULATION_PYTHON ?? (process.platform === 'win32' ? 'python' : 'python3'),
     elmerGrid: process.env.SIMULATION_ELMERGRID ?? 'ElmerGrid',
     elmerSolver: process.env.SIMULATION_ELMERSOLVER ?? 'ElmerSolver',
+    calculix: process.env.SIMULATION_CCX ?? 'ccx',
     timeoutMs: Number(process.env.SIMULATION_TIMEOUT_MS ?? 120000),
   });
   // Serve the 2025-era handshake as well: stock MCP hosts negotiate
